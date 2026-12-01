@@ -118,7 +118,7 @@ With the variables from step 3 in your shell (with Doppler, run `doppler run -- 
 curl -s "$APP_ORIGIN/healthz"                     # {"status":"ok",...}
 export HTML_PUBLISHER_URL="$APP_ORIGIN" HTML_PUBLISHER_TOKEN="$BEARER_TOKEN"
 printf '<!doctype html><title>Hello</title><style>body{font-family:"Instrument Sans",sans-serif}</style><h1>Hello</h1><pre class="pikchr">box "it"; arrow; box "works"</pre>' > /tmp/hello.html
-node scripts/publish-html.mjs --json --title "Hello" /tmp/hello.html
+node scripts/publish-html.mjs --json --title "Hello" --ttl 24h /tmp/hello.html
 ```
 
 The output should say `"linkVerified": true`. Open its `viewerUrl`: you should see the heading in Instrument Sans and a small diagram.
@@ -155,13 +155,20 @@ Set `PUBLIC_ORIGIN=https://pages.yourdomain.com` in the deployment environment a
 
 ### 8. Point your agents at it
 
-On each machine where an agent will publish:
+On each machine where an agent will publish, keep a checkout of this repository and **symlink** (rather than copy) the skills so each skill can resolve `scripts/publish-html.mjs` and `public/` from the checkout:
 
 ```bash
-cp -r skills/* ~/.claude/skills/        # or your harness's skills folder: docs/agent-harnesses.md
+checkout="$HOME/tools/html-artifact-publisher"
+git clone https://github.com/danmestas/html-artifact-publisher.git "$checkout"
+mkdir -p ~/.claude/skills          # or your harness's skills folder: docs/agent-harnesses.md
+for skill in publish-html-page artifact-design artifact-runtime artifact-diagrams artifact-dataviz pikchr; do
+  ln -s "$checkout/skills/$skill" "$HOME/.claude/skills/$skill"
+done
 export HTML_PUBLISHER_URL="$APP_ORIGIN"
 export HTML_PUBLISHER_TOKEN=<a personal API credential>
 ```
+
+If you copy skills instead of symlinking them, also set `HTML_PUBLISHER_CHECKOUT="$checkout"` so the CLI can be located. Or open `$APP_ORIGIN/agent-setup.html` for a copyable setup prompt and safe install script.
 
 Give each person or agent their own **personal API credential** (library → account menu → API credentials) rather than the owner's `BEARER_TOKEN`. What they publish then lands in their own library, and you can revoke a credential on its own.
 
@@ -196,6 +203,7 @@ The instance owner can choose **Clean up unpublished files** (`POST /api/publica
 | `A separate PUBLIC_ORIGIN must be configured before publishing` (503) | Run `deploy.sh` so it deploys the public Worker and sets the app's resolved public origin, or correct the separate HTTPS override |
 | A public page loses scripts, fonts or other external assets | The public CSP blocks external/CDN resources. Bundle them in the selected version and publish a new snapshot |
 | `Unsupported static export` | Remove the detected private runtime dependency or unsupported base URL before publishing; a snapshot has no private runtime/data bridge |
+| Browser tab favicon spins indefinitely on a custom domain | Cloudflare Web Analytics (RUM) auto-injection copies the viewer's CSP nonce onto `beacon.min.js`. Add a Cloudflare Configuration Rule (`disable_rum: true`) matching your publisher hostname so RUM is disabled on it while leaving the rest of your zone untouched |
 
 ## For agents setting this up
 

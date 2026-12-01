@@ -25,7 +25,7 @@ Usage:
   node scripts/publish-html.mjs history <url>
   node scripts/publish-html.mjs list
   node scripts/publish-html.mjs search <query> [--artifact <url>] [--limit 25] [--cursor <cursor>] [--json]
-  node scripts/publish-html.mjs delete <edit-url>
+  node scripts/publish-html.mjs delete <edit-or-plain-url>
   node scripts/publish-html.mjs expire <artifact-url> <ttl|never>
   node scripts/publish-html.mjs new-comment-link <edit-url>   (the old comment link, and any watch using it, stops working)
   node scripts/publish-html.mjs watch <edit-or-comment-url> [--since <hash>] [--interval 30s] [--once] [--cache <dir>]
@@ -50,11 +50,12 @@ A single file is stored as index.html; a directory is stored as-is (it needs an
 index.html or another .html file). Every .html file must be a whole document
 (starting with <!doctype html or <html); the viewer never wraps a fragment.
 Updating with a directory adds and changes files; files missing from the
-directory are kept from the previous version. update accepts a plain /v/<id>
-link on HTML_PUBLISHER_URL's bare HTTP(S) origin using HTML_PUBLISHER_TOKEN.
-The account must be a creator, named editor or instance owner. Explicit read or
-comment links never fall back to that credential. A named editor without a reusable
-read token gets a sign-in-required plain link with linkVerified:false.
+directory are kept from the previous version. update, read, history, expire and
+delete accept a plain /v/<id> link (and read accepts #@<check-in>) on
+HTML_PUBLISHER_URL's bare HTTP(S) origin using HTML_PUBLISHER_TOKEN.
+The account must have the required access. Explicit capability links never fall
+back to that credential. A named editor without a reusable read token gets a
+sign-in-required plain link with linkVerified:false.
 Credentialed API and upload requests refuse redirects. External subresources (scripts,
 stylesheets, images, CSS url/@import) are warned about: the viewer blocks
 external resource loads, so those will not load. Ordinary links and URL text are not
@@ -99,18 +100,43 @@ Links:
 // ---------------------------------------------------------------------------
 
 const args = process.argv.slice(2);
+const booleanFlags = new Set(['--delete-local', '--json', '--copy', '--no-clipboard', '--once', '--help', '-h']);
 const flagsWithValues = new Set(['--icon', '--title', '--ttl', '--slug', '--message', '--notes', '--out', '--since', '--interval', '--cache', '--limit', '--cursor', '--artifact']);
-const hasFlag = flag => args.includes(flag);
-const flagValue = flag => {
-  const i = args.indexOf(flag);
-  return i !== -1 && i + 1 < args.length ? args[i + 1] : undefined;
-};
+const parsedFlags = new Map();
 const positional = [];
 for (let i = 0; i < args.length; i++) {
-  if (flagsWithValues.has(args[i])) { i++; continue; }
-  if (args[i].startsWith('-')) continue;
-  positional.push(args[i]);
+  const token = args[i];
+  if (token === '--') {
+    positional.push(...args.slice(i + 1));
+    break;
+  }
+  const eq = token.startsWith('--') ? token.indexOf('=') : -1;
+  const flag = eq > 0 ? token.slice(0, eq) : token;
+  if (booleanFlags.has(flag)) {
+    if (eq > 0) die(`${flag} does not take a value`, 2);
+    parsedFlags.set(flag, true);
+    continue;
+  }
+  if (flagsWithValues.has(flag)) {
+    if (eq > 0) {
+      const val = token.slice(eq + 1);
+      if (!val) die(`${flag} needs a value`, 2);
+      parsedFlags.set(flag, val);
+    } else {
+      const next = args[i + 1];
+      if (next === undefined || next.startsWith('--')) die(`${flag} needs a value`, 2);
+      parsedFlags.set(flag, next);
+      i++;
+    }
+    continue;
+  }
+  if (token.startsWith('--') || /^-[a-zA-Z]/.test(token)) {
+    die(`unknown option: ${flag}. Run with --help for usage.`, 2);
+  }
+  positional.push(token);
 }
+const hasFlag = flag => parsedFlags.has(flag);
+const flagValue = flag => (typeof parsedFlags.get(flag) === 'string' ? parsedFlags.get(flag) : undefined);
 
 if (hasFlag('--help') || hasFlag('-h')) {
   console.log(HELP);
@@ -250,13 +276,17 @@ async function publish() {
   const sourceName = basename(filePath);
   const title = flagValue('--title') ?? sourceName;
 
+  const rawTtl = flagValue('--ttl');
+  if (rawTtl === undefined && !jsonOnly) {
+    console.warn('Warning: --ttl omitted; using the 7d compatibility default. Pass --ttl 24h, --ttl never, or an explicit duration.');
+  }
   const result = await createArtifact(base, token, {
     title,
     icon,
     files,
     user,
     message: flagValue('--message') ?? `Publish ${sourceName}`,
-    ttlSeconds: parseTtl(flagValue('--ttl') ?? '7d'),
+    ttlSeconds: parseTtl(rawTtl ?? '7d'),
     slug: flagValue('--slug'),
   });
   output({
@@ -282,11 +312,18 @@ async function publish() {
   }
 }
 
-/** Explicit capability authority wins; tokenless updates use one pinned origin. */
-function updateLink(raw) {
+/** Explicit capability authority wins; tokenless links use one pinned origin. */
+function resolveLink(raw, { allowVersion = false } = {}) {
   let url;
   try { url = new URL(raw); } catch { die(`not a URL: ${redact(raw)}`); }
-  if (url.hash) return parseLink(raw);
+  let at = '';
+  if (url.hash) {
+    if (allowVersion && url.hash.startsWith('#@')) {
+      try { at = decodeURIComponent(url.hash.slice(2)); } catch { at = url.hash.slice(2); }
+    } else {
+      return parseLink(raw);
+    }
+  }
   const match = /^\/v\/([A-Za-z0-9_-]{1,64})$/.exec(url.pathname);
   if (!match) die(`not an artifact link (expected /v/<id>): ${redact(raw)}`);
   let configured;
@@ -299,13 +336,13 @@ function updateLink(raw) {
   }
   const art = new Artifact(url.origin, match[1], '');
   art.auth = `Bearer ${env('HTML_PUBLISHER_TOKEN')}`;
-  return { base: url.origin, id: match[1], token: '', at: '', art };
+  return { base: url.origin, id: match[1], token: '', at, art };
 }
 
 async function update() {
   const [rawUrl, filePath] = positional;
   if (!rawUrl || !filePath) die('usage: update <edit-or-plain-url> <file.html | dir>');
-  const link = updateLink(rawUrl);
+  const link = resolveLink(rawUrl);
   const { files, warnings } = readInput(filePath);
   await checkDiagrams(files);
   let current;
@@ -337,7 +374,7 @@ async function update() {
 async function read() {
   const [rawUrl] = positional;
   if (!rawUrl) die('usage: read <url> [--out <dir>]');
-  const link = parseLink(rawUrl);
+  const link = resolveLink(rawUrl, { allowVersion: true });
   const { files, missing, blobs = {} } = await link.art.bundle(link.at);
   const names = Object.keys(files);
   // Images and other large files are stored as blobs: fetch their real bytes.
@@ -360,7 +397,7 @@ async function read() {
 async function history() {
   const [rawUrl] = positional;
   if (!rawUrl) die('usage: history <url>');
-  const { timeline } = await parseLink(rawUrl).art.info();
+  const { timeline } = await resolveLink(rawUrl).art.info();
   if (jsonOnly) return console.log(JSON.stringify(timeline));
   for (const c of timeline) console.log(`${c.uuid.slice(0, 12)}  ${c.time}  ${c.user.padEnd(10)}  ${c.comment}`);
 }
@@ -399,7 +436,7 @@ async function expire() {
   const [rawUrl, ttl] = positional;
   if (!rawUrl || !ttl || positional.length !== 2) die('usage: expire <artifact-url> <ttl|never>');
   const seconds = parseTtl(ttl);
-  const link = parseLink(rawUrl);
+  const link = resolveLink(rawUrl);
   // Never send the configured owner credential to an origin taken from a link.
   const configured = new URL(env('HTML_PUBLISHER_URL'));
   if (!['http:', 'https:'].includes(configured.protocol) || configured.username || configured.password
@@ -416,24 +453,28 @@ async function expire() {
     if (!response.ok) die(redact(data.error || `expiration request failed: HTTP ${response.status}`));
     return data;
   };
-  // Account credentials intentionally do not expose capability tokens. Obtain
-  // the shareable read link using the supplied link's own authority instead.
-  const linked = await link.art.info();
-  const readToken = linked.readToken || (linked.role === 'read' ? link.token : null);
-  if (!readToken) die('expire needs a read or edit link, plus owner automation credentials');
+  let readToken = null;
+  if (link.token) {
+    // Account credentials intentionally do not expose capability tokens. Obtain
+    // the shareable read link using the supplied link's own authority instead.
+    const linked = await link.art.info();
+    readToken = linked.readToken || (linked.role === 'read' ? link.token : null);
+    if (!readToken) die('expire needs a read or edit link, plus owner automation credentials');
+  }
   const expiresAt = seconds ? new Date(Date.now() + seconds * 1000).toISOString() : null;
   const result = await call(`${path}/manage`, { method: 'PATCH', body: JSON.stringify({ expiresAt }) });
   const info = await call(path);
-  const viewerUrl = `${configured.origin}/v/${link.id}#${readToken}`;
+  if (!readToken && info.readToken) readToken = info.readToken;
+  const viewerUrl = readToken ? `${configured.origin}/v/${link.id}#${readToken}` : `${configured.origin}/v/${link.id}`;
   output({ id: link.id, viewerUrl, expiresAt: info.expiresAt, expirationPending: !!result.expirationPending,
-    linkVerified: await verifyLink(configured.origin, link.id, viewerUrl) }, viewerUrl);
+    linkVerified: readToken ? await verifyLink(configured.origin, link.id, viewerUrl) : false }, viewerUrl);
   if (result.expirationPending && !jsonOnly) console.warn('Expiration accepted; the library projection is still pending.');
 }
 
 async function remove() {
   const [rawUrl] = positional;
-  if (!rawUrl) die('usage: delete <edit-url>');
-  const link = parseLink(rawUrl);
+  if (!rawUrl) die('usage: delete <edit-or-plain-url>');
+  const link = resolveLink(rawUrl);
   await link.art.remove();
   if (!jsonOnly) console.log(`Deleted ${link.id}`);
 }
@@ -485,8 +526,7 @@ function output(result, viewerUrl) {
   if (jsonOnly) {
     console.log(JSON.stringify(result));
   } else {
-    console.log(JSON.stringify(result, null, 2));
-    console.log(`\n${command === 'expire' ? 'Expiration updated' : 'Published'}: ${viewerUrl}`);
+    console.log(`${command === 'expire' ? 'Expiration updated' : 'Published'}: ${viewerUrl}`);
     console.log('   Post this link to the user: it opens the newest version.');
     if (result.commentUrl) console.log(`   Comment link: ${result.commentUrl}`);
     if (result.editUrl) console.log(`   Edit link (keep private): ${result.editUrl}`);

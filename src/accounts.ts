@@ -182,6 +182,7 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       const token = authorization.slice(6).trim();
       const permission = await env.REPO.getByName(artifactId).role({owner:false,token});
       if (!permission) return error('Not found',404);
+      if (permission === 'clean') return error('Clean read links cannot search',403);
       if ((url.searchParams.has('scope') && url.searchParams.get('scope') !== 'library')
         || ['ownerId','status','expiry'].some(name => url.searchParams.has(name))
         || !['all','archived'].includes(url.searchParams.get('view') ?? 'all')) return error('Artifact Token search is limited to one artifact',403);

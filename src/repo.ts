@@ -50,7 +50,9 @@ interface TicketChange {
 
 /** Each role can do everything the ones before it can. */
 export type Role = 'read' | 'comment' | 'write';
-const RANK: Record<Role, number> = { read: 0, comment: 1, write: 2 };
+/** Capability tokens also include `clean` (view latest version only, no history or comments). */
+export type AccessRole = 'clean' | Role;
+const RANK: Record<AccessRole, number> = { clean: -1, read: 0, comment: 1, write: 2 };
 
 // History budgets are checked before WASM expansion. They do not truncate responses:
 // traversal continues with a cursor, or a single oversized history fails explicitly.
@@ -84,6 +86,7 @@ export interface CreateArgs {
   expiresAt: number | null;      // unix seconds
   readToken: string;
   writeToken: string;
+  cleanToken?: string;
 }
 
 export interface Meta {
@@ -113,8 +116,9 @@ export interface GuestProfile {
 }
 
 /** The ops a caller may run, by the role they need. */
-const NEEDS: Record<string, Role> = {
-  tip: 'read', info: 'read', bundle: 'read', preview: 'read', raw: 'read', uvGet: 'read', uvList: 'read',
+const NEEDS: Record<string, AccessRole> = {
+  tip: 'clean', bundle: 'clean',
+  info: 'read', preview: 'read', raw: 'read', uvGet: 'read', uvList: 'read',
   ticketThreads: 'read', ticketChanges: 'read', timelineSince: 'read', attachList: 'read', attachRead: 'read', attachExternals: 'read',
   ticketAdd: 'comment', ticketSet: 'comment', attachAdd: 'comment', attachAddExternal: 'comment', attachDelete: 'comment',
   commit: 'write', uvSet: 'write',
@@ -141,9 +145,9 @@ export class Repo extends DurableObject<Env> {
     ctx.storage.sql.exec('PRAGMA foreign_keys = OFF');
   }
 
-  private meta(): (Meta & { readHash: string; writeHash: string; commentHash: string }) | null {
+  private meta(): (Meta & { readHash: string; writeHash: string; commentHash: string; cleanHash: string }) | null {
     const rows = this.ctx.storage.sql
-      .exec<{ id: string; title: string; created_at: number; expires_at: number | null; read_hash: string; write_hash: string; comment_hash: string }>(
+      .exec<{ id: string; title: string; created_at: number; expires_at: number | null; read_hash: string; write_hash: string; comment_hash: string; clean_hash: string }>(
         `SELECT * FROM _artifact LIMIT 1`,
       )
       .toArray();
@@ -151,7 +155,7 @@ export class Repo extends DurableObject<Env> {
     if (!r || (r.expires_at != null && r.expires_at <= Date.now() / 1000)) return null;
     return {
       id: r.id, title: r.title, createdAt: r.created_at, expiresAt: r.expires_at,
-      readHash: r.read_hash, writeHash: r.write_hash, commentHash: r.comment_hash,
+      readHash: r.read_hash, writeHash: r.write_hash, commentHash: r.comment_hash, cleanHash: r.clean_hash ?? '',
     };
   }
 
@@ -164,7 +168,8 @@ export class Repo extends DurableObject<Env> {
       id TEXT NOT NULL, title TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER,
       read_hash TEXT NOT NULL, write_hash TEXT NOT NULL,
       read_token TEXT NOT NULL DEFAULT '',
-      comment_hash TEXT NOT NULL DEFAULT '', comment_token TEXT NOT NULL DEFAULT '')`);
+      comment_hash TEXT NOT NULL DEFAULT '', comment_token TEXT NOT NULL DEFAULT '',
+      clean_hash TEXT NOT NULL DEFAULT '', clean_token TEXT NOT NULL DEFAULT '')`);
     // Artifacts made before comment links have no comment token until an editor asks for one.
     if (!sql.exec<{ name: string }>('PRAGMA table_info(_artifact)').toArray().some(c => c.name === 'comment_hash')) {
       sql.exec(`ALTER TABLE _artifact ADD COLUMN comment_hash TEXT NOT NULL DEFAULT ''`);
@@ -173,6 +178,8 @@ export class Repo extends DurableObject<Env> {
     // Expiration is this object's authority; the revision names the newest
     // intent so a stale Registry projection can never overwrite a newer one.
     const artifactCols = sql.exec<{ name: string }>('PRAGMA table_info(_artifact)').toArray().map(c => c.name);
+    if (!artifactCols.includes('clean_hash')) sql.exec(`ALTER TABLE _artifact ADD COLUMN clean_hash TEXT NOT NULL DEFAULT ''`);
+    if (!artifactCols.includes('clean_token')) sql.exec(`ALTER TABLE _artifact ADD COLUMN clean_token TEXT NOT NULL DEFAULT ''`);
     if (!artifactCols.includes('expiration_revision')) sql.exec(`ALTER TABLE _artifact ADD COLUMN expiration_revision INTEGER NOT NULL DEFAULT 0`);
     if (!artifactCols.includes('projected_revision')) sql.exec(`ALTER TABLE _artifact ADD COLUMN projected_revision INTEGER NOT NULL DEFAULT 0`);
     if (!artifactCols.includes('pending_actor')) sql.exec(`ALTER TABLE _artifact ADD COLUMN pending_actor TEXT`);
@@ -193,12 +200,15 @@ export class Repo extends DurableObject<Env> {
       files: args.files, readToken: args.readToken, writeToken: args.writeToken,
     });
     if (!reply.ok) return reply;
+    const cleanToken = args.cleanToken ?? '';
     this.ctx.storage.sql.exec(
-      `INSERT INTO _artifact (id, title, created_at, expires_at, read_hash, write_hash, read_token) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO _artifact (id, title, created_at, expires_at, read_hash, write_hash, read_token, clean_hash, clean_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args.id, args.title, Math.floor(Date.now() / 1000), args.expiresAt,
       await sha256hex(args.readToken), await sha256hex(args.writeToken),
       // Kept so editors can share the read link; the write token is never stored.
       args.readToken,
+      cleanToken ? await sha256hex(cleanToken) : '',
+      cleanToken,
     );
     if (args.expiresAt != null) await this.ctx.storage.setAlarm(args.expiresAt * 1000);
     await this.indexSearch();
@@ -288,7 +298,7 @@ export class Repo extends DurableObject<Env> {
   }
 
   /** The role `caller` holds on this artifact, or null for none. */
-  async role(caller: Caller): Promise<Role | null> {
+  async role(caller: Caller): Promise<AccessRole | null> {
     this.ensureTable();
     const m = this.meta();
     if (!m) return null;
@@ -299,6 +309,7 @@ export class Repo extends DurableObject<Env> {
     if (timingSafeEqual(h, m.writeHash)) return 'write';
     if (m.commentHash && timingSafeEqual(h, m.commentHash)) return 'comment';
     if (timingSafeEqual(h, m.readHash)) return 'read';
+    if (m.cleanHash && timingSafeEqual(h, m.cleanHash)) return 'clean';
     return null;
   }
 
@@ -308,7 +319,13 @@ export class Repo extends DurableObject<Env> {
     const role = await this.role(caller);
     if (!need || !role) return { error: 'not found', code: 'not_found' };
     if (RANK[role] < RANK[need]) {
-      return { error: role === 'read' ? 'this link is read-only' : 'this link can only comment', code: 'forbidden' };
+      return {
+        error: role === 'clean' ? 'this link is view-only' : role === 'read' ? 'this link is read-only' : 'this link can only comment',
+        code: 'forbidden',
+      };
+    }
+    if (role === 'clean' && request.op === 'bundle' && request.at) {
+      return { error: 'this link can only view the latest version', code: 'forbidden' };
     }
     if (request.op === 'ticketAdd' || request.op === 'ticketSet') {
       this.provenanceTable();
@@ -515,6 +532,32 @@ export class Repo extends DurableObject<Env> {
     return token;
   }
 
+  /**
+   * The optional chromeless read token, when enabled, for a write-capable caller.
+   * Never minted automatically on read.
+   */
+  async cleanToken(caller: Caller): Promise<string | null> {
+    if ((await this.role(caller)) !== 'write') return null;
+    const stored = this.ctx.storage.sql.exec<{ clean_token: string }>(`SELECT clean_token FROM _artifact`).toArray()[0]?.clean_token ?? '';
+    return stored || null;
+  }
+
+  /** Create or replace the optional chromeless read token; any previous one stops working at once. */
+  async rotateCleanToken(caller: Caller): Promise<string | null> {
+    if ((await this.role(caller)) !== 'write') return null;
+    const token = genToken();
+    const hash = await sha256hex(token);
+    this.ctx.storage.sql.exec(`UPDATE _artifact SET clean_hash = ?, clean_token = ?`, hash, token);
+    return token;
+  }
+
+  /** Disable the optional chromeless read token; existing clean links stop working at once. */
+  async revokeCleanToken(caller: Caller): Promise<boolean> {
+    if ((await this.role(caller)) !== 'write') return false;
+    this.ctx.storage.sql.exec(`UPDATE _artifact SET clean_hash = '', clean_token = ''`);
+    return true;
+  }
+
   async rename(title: string): Promise<void> {
     this.ctx.storage.sql.exec(`UPDATE _artifact SET title = ?`, title);
   }
@@ -568,7 +611,9 @@ export class Repo extends DurableObject<Env> {
 
   /** Full metadata is the inherited TicketList cost; histories are bounded sequential scans, never one all-history WASM value. */
   async discussionThreads(caller: Caller, person: DiscussionPerson, query: DiscussionQuery): Promise<FossilReply<unknown>> {
-    if (!(await this.role(caller)) || !this.meta()) return { error: 'not found', code: 'not_found' };
+    const role = await this.role(caller);
+    if (!role || !this.meta()) return { error: 'not found', code: 'not_found' };
+    if (role === 'clean') return { error: 'this link is view-only', code: 'forbidden' };
     this.discussionTables();
     const viewer = this.discussionViewer(person);
     const r = run<DiscussionThread[]>(this.ctx.storage, { op: 'ticketList' });
@@ -687,6 +732,7 @@ export class Repo extends DurableObject<Env> {
   async discussionPost(caller: Caller, person: DiscussionPerson, req: NonNullable<ReturnType<typeof ticketChange>>, fallbackAuthor: string, expectedIdentity?: string): Promise<FossilReply<{ ticketUuid: string; artifact: string; discussion: boolean; author: string }>> {
     const role = await this.role(caller);
     if (!role || !this.meta()) return { error: 'not found', code: 'not_found' };
+    if (role === 'clean') return { error: 'this link is view-only', code: 'forbidden' };
     this.discussionTables();
     const viewer = this.discussionViewer(person);
     if (expectedIdentity !== undefined && expectedIdentity !== viewer.key) return { error: 'Comment identity changed. Refresh before trying again.', code: 'identity_changed' };
@@ -717,7 +763,9 @@ export class Repo extends DurableObject<Env> {
 
   /** Read/follow preferences are private, require a real principal, and never write Fossil. */
   async discussionView(caller: Caller, person: DiscussionPerson, ticket: string, input: { readThrough?: string; following?: boolean }, expectedIdentity?: string): Promise<FossilReply<unknown>> {
-    if (!(await this.role(caller)) || !this.meta()) return { error: 'not found', code: 'not_found' };
+    const role = await this.role(caller);
+    if (!role || !this.meta()) return { error: 'not found', code: 'not_found' };
+    if (role === 'clean') return { error: 'this link is view-only', code: 'forbidden' };
     this.discussionTables();
     const viewer = this.discussionViewer(person);
     if (expectedIdentity !== undefined && expectedIdentity !== viewer.key) return { error: 'Comment identity changed. Refresh before trying again.', code: 'identity_changed' };
@@ -742,7 +790,9 @@ export class Repo extends DurableObject<Env> {
 
   /** Append a text-only correction, with its trusted original linkage committed atomically. */
   async correctDiscussion(caller: Caller, person: DiscussionPerson, ticket: string, original: string, text: string, expectedIdentity?: string): Promise<FossilReply<{ ticketUuid: string; artifact: string; correctionOf: string; discussion: boolean; author: string }>> {
-    if (!(await this.role(caller)) || !this.meta()) return { error: 'not found', code: 'not_found' };
+    const role = await this.role(caller);
+    if (!role || !this.meta()) return { error: 'not found', code: 'not_found' };
+    if (role === 'clean') return { error: 'this link is view-only', code: 'forbidden' };
     this.discussionTables();
     const viewer = this.discussionViewer(person);
     if (expectedIdentity !== undefined && expectedIdentity !== viewer.key) return { error: 'Comment identity changed. Refresh before trying again.', code: 'identity_changed' };

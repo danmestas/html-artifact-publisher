@@ -348,6 +348,7 @@ function forgetAccount(previous = null) {
     // link must never use one after that identity is gone.
     delete info.readToken;
     delete info.commentToken;
+    delete info.cleanToken;
     if (shown) renderChrome();
   }
   const cookieOnly = !link?.token;
@@ -646,6 +647,10 @@ function ago(iso) {
 
 function linkWith(token, at = '') {
   return location.origin + location.pathname + fragment({ token, at });
+}
+
+function cleanLinkWith(token) {
+  return `${location.origin}/c/${location.pathname.slice(3)}#${token}`;
 }
 
 function submitOnModEnter(textarea, form) {
@@ -994,7 +999,7 @@ async function copyThreadLink(t, status) {
       if (shown) { renderChrome(); renderThreads(); }
     } catch (error) {
       if (!scopeCurrent(scope)) return;
-      if (info) { info.canManage = false; delete info.readToken; delete info.commentToken; }
+      if (info) { info.canManage = false; delete info.readToken; delete info.commentToken; delete info.cleanToken; }
       if (error.status === 403 || error.status === 404) {
         identityEpoch++;
         threadRequest++;
@@ -2976,6 +2981,83 @@ function commentLinkRow() {
   return row;
 }
 
+let cleanLinkState = { state: 'idle', timer: 0, error: '' };
+function cleanLinkRow() {
+  if (!info.cleanToken) {
+    const busy = cleanLinkState.state === 'busy';
+    const create = el('button', {
+      id: 'createCleanLink',
+      type: 'button',
+      className: 'renew',
+      textContent: busy ? 'Creating…' : (cleanLinkState.error || 'Create clean link'),
+      disabled: busy,
+    });
+    create.addEventListener('click', async () => {
+      cleanLinkState = { state: 'busy', timer: 0, error: '' };
+      renderShare();
+      try {
+        info.cleanToken = (await art.newCleanLink()).cleanToken;
+        cleanLinkState = { state: 'idle', timer: 0, error: '' };
+      } catch (e) {
+        cleanLinkState = { state: 'idle', timer: 0, error: `Could not create: ${e.message}` };
+      }
+      renderShare();
+    });
+    return el('div', { className: 'share-row' },
+      el('label', { htmlFor: 'createCleanLink' },
+        el('span', {}, 'Clean read link'),
+        el('span', { className: 'hint', textContent: 'Optional view-only link to the latest version with no toolbar, version history, or comments.' })),
+      create);
+  }
+  const row = shareRow(
+    'cleanLink',
+    'Clean read link',
+    'View-only link to the latest version with no toolbar, version history, or comments.',
+    cleanLinkWith(info.cleanToken),
+  );
+  const label = { idle: cleanLinkState.error || 'New link', asking: 'Old link stops working. Replace?', busy: 'Working…' }[cleanLinkState.state];
+  const renew = el('button', { id: 'renewCleanLink', type: 'button', className: 'renew', textContent: label, disabled: cleanLinkState.state === 'busy' });
+  renew.addEventListener('click', async () => {
+    clearTimeout(cleanLinkState.timer);
+    if (cleanLinkState.state === 'idle') {
+      cleanLinkState = { state: 'asking', error: '', timer: setTimeout(() => { cleanLinkState = { state: 'idle', timer: 0, error: '' }; renderShare(); }, 10000) };
+      renderShare();
+      return;
+    }
+    cleanLinkState = { state: 'busy', timer: 0, error: '' };
+    renderShare();
+    try {
+      info.cleanToken = (await art.newCleanLink()).cleanToken;
+      cleanLinkState = { state: 'idle', timer: 0, error: '' };
+    } catch (e) {
+      cleanLinkState = { state: 'idle', timer: 0, error: `Could not replace: ${e.message}` };
+    }
+    renderShare();
+  });
+  const disable = el('button', { id: 'disableCleanLink', type: 'button', className: 'renew danger', textContent: 'Disable', disabled: cleanLinkState.state === 'busy' });
+  disable.addEventListener('click', async () => {
+    if (!(await confirmDialog({
+      title: 'Disable clean read link?',
+      body: 'Existing clean read links will stop working immediately. You can create a new one later.',
+      confirmLabel: 'Disable',
+      danger: true,
+    }))) return;
+    clearTimeout(cleanLinkState.timer);
+    cleanLinkState = { state: 'busy', timer: 0, error: '' };
+    renderShare();
+    try {
+      await art.revokeCleanLink();
+      delete info.cleanToken;
+      cleanLinkState = { state: 'idle', timer: 0, error: '' };
+    } catch (e) {
+      cleanLinkState = { state: 'idle', timer: 0, error: `Could not disable: ${e.message}` };
+    }
+    renderShare();
+  });
+  row.append(el('div', { className: 'share-row-actions' }, renew, disable));
+  return row;
+}
+
 let publications = [];
 let publicationCursor = '';
 let publicationBusy = false;
@@ -3122,6 +3204,7 @@ function renderShare() {
       info.canManage && info.readToken
         ? shareRow('readLink', 'Read link', 'Anyone with it can view every version and comment, but cannot edit.', linkWith(info.readToken))
         : null,
+      can.edit ? cleanLinkRow() : null,
       can.commentLink ? commentLinkRow() : null,
     ].filter(Boolean));
     $('shareFoot').textContent = info.canManage && info.readToken
@@ -3137,6 +3220,7 @@ function renderShare() {
   const clone = `fossil clone ${location.origin.replace('://', `://${login}:${link.token}@`)}/r/${art.id}`;
   $('shareRows').replaceChildren(...[
     readToken ? shareRow('readLink', 'Read link', 'Anyone with it can view every version.', linkWith(readToken)) : null,
+    writer ? cleanLinkRow() : null,
     can.commentLink ? commentLinkRow() : null,
     writer ? shareRow('editLink', 'Edit link', 'Can publish new versions and delete. Share only with editors.', linkWith(link.token), { secret: true }) : null,
     writer || reader ? shareRow('cloneCmd', 'Clone with Fossil', writer ? 'The whole history, to edit locally and push back.' : 'The whole history, read-only.', clone, { secret: writer }) : null,
@@ -3186,7 +3270,7 @@ for (const [btn, menu] of popovers) {
     choices[(index + (e.key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length]?.focus();
   });
 }
-document.addEventListener('click', () => closePopovers());
+document.addEventListener('click', e => { if (!e.target?.closest?.('dialog')) closePopovers(); });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     const open = popovers.find(([, menu]) => !$(menu).hidden);
@@ -3539,7 +3623,7 @@ async function exportRenderedCopy(action) {
     await verifyCopyAccess(scope);
     const source = await captureRenderedCopy(scope);
     if (!copyCurrent(scope)) throw new Error('The document changed. Try again.');
-    const copy = await prepareRenderedCopy(source, { origin: location.origin, blobs: shown.blobs, nonce: NONCE, omit: [link?.token, info?.readToken, info?.commentToken] });
+    const copy = await prepareRenderedCopy(source, { origin: location.origin, blobs: shown.blobs, nonce: NONCE, omit: [link?.token, info?.readToken, info?.commentToken, info?.cleanToken] });
     await verifyCopyAccess(scope);
     const url = URL.createObjectURL(new Blob([copy.html], { type: 'text/html;charset=utf-8' }));
     setTimeout(() => URL.revokeObjectURL(url), 120000);
@@ -3695,6 +3779,10 @@ async function fetchTextBlobs(bundle) {
 
 async function reload(show) {
   info = await art.info();
+  if (info.role === 'clean' && link?.token) {
+    location.replace(cleanLinkWith(link.token));
+    return false;
+  }
   setArtifactFavicon(resolveIcon(info.icon, info.title));
   if (show) {
     shown = await art.bundle(link.at);
@@ -3758,7 +3846,7 @@ async function main() {
   // cached document as if it were an anonymous sign-in continuation.
   if (!link.token) await confirmAccount({ fresh: true });
   paintSignin();
-  await reload(true);
+  if ((await reload(true)) === false) return;
   await guestUI.loadProfile();
   await loadThreads();
   startSidebar();

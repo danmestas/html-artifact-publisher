@@ -1834,7 +1834,7 @@ function openPerson(p) {
   openDialog(personName(p) || p.email, details, actions);
 }
 // Each audit row as a sentence. The audit keeps the actor; artifact and account targets when recorded.
-const EVENT_KIND = { publish: 'artifacts', delete: 'artifacts', expired: 'artifacts', 'rotate-comment-link': 'artifacts', archive: 'artifacts', restore: 'artifacts', rename: 'artifacts', transfer: 'artifacts', sharing_change: 'artifacts', expiration: 'artifacts', invite: 'people', invite_withdrawn: 'people', account_disabled: 'people', account_active: 'people', credential_create: 'credentials', credential_revoke: 'credentials', sign_in: 'sign-ins' };
+const EVENT_KIND = { publish: 'artifacts', delete: 'artifacts', expired: 'artifacts', 'rotate-comment-link': 'artifacts', 'rotate-clean-link': 'artifacts', 'revoke-clean-link': 'artifacts', archive: 'artifacts', restore: 'artifacts', rename: 'artifacts', transfer: 'artifacts', sharing_change: 'artifacts', expiration: 'artifacts', invite: 'people', invite_withdrawn: 'people', account_disabled: 'people', account_active: 'people', credential_create: 'credentials', credential_revoke: 'credentials', sign_in: 'sign-ins' };
 const EVENT_GLYPH = { artifacts: '▤', people: '✉', credentials: '⚿', 'sign-ins': '→', account_disabled: '⊘', account_active: '✓' };
 function eventSentence(e) {
   const artifact = e.artifactId && !['delete','expired'].includes(e.action) ? node('a', { href: viewerUrl({ id: e.artifactId }), textContent: e.artifactTitle || 'an artifact' }) : (e.artifactTitle || 'an artifact');
@@ -1849,6 +1849,8 @@ function eventSentence(e) {
   const verbs = {
     publish: ['published ', artifact], delete: ['deleted ', artifact], expired: ['expired ', artifact, ' and permanently deleted its private content and history'],
     'rotate-comment-link': ['rotated the comment link for ', artifact],
+    'rotate-clean-link': ['created or rotated the clean read link for ', artifact],
+    'revoke-clean-link': ['disabled the clean read link for ', artifact],
     invite: ['invited ', target || 'someone'], invite_withdrawn: ['withdrew the invitation to ', target || 'someone'], archive: ['archived ', artifact], restore: ['restored ', artifact], rename: ['renamed ', artifact],
     transfer: ['transferred ', artifact], sharing_change: ['changed who can open ', artifact], expiration: ['changed the expiration of ', artifact], sign_in: ['signed in'],
     account_disabled: ['suspended ', target || 'an account'], account_active: ['reactivated ', target || 'an account'],

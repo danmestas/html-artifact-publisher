@@ -162,6 +162,12 @@ export class Artifact {
   /** Replace the comment link; the old one stops working. Returns { commentToken, commentUrl }. */
   newCommentLink() { return call(`${this.base}/comment-link`, { method: 'POST', auth: this.auth }); }
 
+  /** Create or replace the optional chromeless read link; any old one stops working. Returns { cleanToken, cleanUrl }. */
+  newCleanLink() { return call(`${this.base}/clean-link`, { method: 'POST', auth: this.auth }); }
+
+  /** Disable the optional chromeless read link; existing clean links stop working at once. */
+  revokeCleanLink() { return call(`${this.base}/clean-link`, { method: 'DELETE', auth: this.auth }); }
+
   /** Bounded discussion query; returns {tickets,limit,truncated,nextCursor,viewer}. Cursor is query/identity-bound. */
   tickets(options = {}) {
     const query = new URLSearchParams();
@@ -221,11 +227,12 @@ export class Artifact {
 }
 
 /** Owner calls, with the bearer token. */
-export async function createArtifact(origin, bearer, { title, slug, ttlSeconds, message, user, files, icon }) {
+export async function createArtifact(origin, bearer, { title, slug, ttlSeconds, message, user, files, icon, cleanLink }) {
   if (!validIcon(icon)) throw new TypeError('Invalid artifact icon');
   const stored = await withBlobs(files, `${origin}/api/blobs`, `Bearer ${bearer}`);
   return call(`${origin}/api/artifacts`, {
-    method: 'POST', auth: `Bearer ${bearer}`, body: { title, slug, ttlSeconds, message, user, icon, files: encodeFiles(stored) },
+    method: 'POST', auth: `Bearer ${bearer}`,
+    body: { title, slug, ttlSeconds, message, user, icon, ...(cleanLink ? { cleanLink: true } : {}), files: encodeFiles(stored) },
   });
 }
 

@@ -2,6 +2,9 @@
   "name": "html-artifact-publisher",
   "version": "0.1.0",
   "private": true,
+  "bin": {
+    "publish-html": "scripts/publish-html.mjs"
+  },
   "engines": {
     "node": ">=24.0.0"
   },

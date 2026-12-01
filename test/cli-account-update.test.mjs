@@ -153,4 +153,56 @@ test('account-authorized CLI updates obey named grants',async t=>{
     const next=(await call('/api/artifacts/'+own.data.id,{cookie:editor.cookie})).data;
     assert.equal(next.tip,output.checkin);assert.equal(next.timeline.length,2,'one update adds exactly one check-in');
   });
+  await t.test('search viewerUrl chains directly into plain-link read, history, expire, and delete',async()=>{
+    const runCli=async(args,credential=issued.data.token)=>{
+      try{return{code:0,...await exec(process.execPath,['scripts/publish-html.mjs',...args],{cwd:root,timeout:15000,env:{...process.env,HTML_PUBLISHER_URL:app.base,HTML_PUBLISHER_TOKEN:credential}})}}
+      catch(error){return{code:error.code,stdout:error.stdout||'',stderr:error.stderr||''};}
+    };
+    const own=await call('/api/artifacts',{cookie:editor.cookie,body:{title:'Plain chain fixture',ttlSeconds:3600,files:{'index.html':Buffer.from('<!doctype html><h1>Chain v1</h1><p>uniquechainphrase</p>').toString('base64')}}});assert.equal(own.status,201);
+    const firstTip=own.data.tip,plain=app.base+'/v/'+own.data.id;
+    writeFileSync(join(dir,'index.html'),'<!doctype html><h1>Chain v2</h1><p>uniquechainphrase</p>');
+    const up=await runCli(['update','--json','--no-clipboard','--message=second-chain',plain,dir]);assert.equal(up.code,0,up.stderr);
+    const found=await runCli(['search','uniquechainphrase','--json']);assert.equal(found.code,0,found.stderr);
+    const hit=JSON.parse(found.stdout).artifacts.find(x=>x.id===own.data.id);
+    assert.ok(hit,'search finds the artifact');
+    assert.equal(hit.viewerUrl,plain,'search hands back a tokenless viewerUrl');
+    const readTip=await runCli(['read',hit.viewerUrl]);assert.equal(readTip.code,0,readTip.stderr);
+    assert.match(readTip.stdout,/<h1>Chain v2<\/h1>/);
+    const readV1=await runCli(['read',`${hit.viewerUrl}#@${firstTip.slice(0,12)}`]);assert.equal(readV1.code,0,readV1.stderr);
+    assert.match(readV1.stdout,/<h1>Chain v1<\/h1>/);
+    const hist=await runCli(['history','--json',hit.viewerUrl]);assert.equal(hist.code,0,hist.stderr);
+    assert.equal(JSON.parse(hist.stdout).length,2);
+    const exp=await runCli(['expire','--json','--no-clipboard',hit.viewerUrl,'never']);assert.equal(exp.code,0,exp.stderr);
+    const expOut=JSON.parse(exp.stdout);assert.equal(expOut.expiresAt,null);assert.equal(expOut.linkVerified,true);
+    const del=await runCli(['delete',hit.viewerUrl]);assert.equal(del.code,0,del.stderr);
+    assert.equal((await call('/api/artifacts/'+own.data.id,{cookie:editor.cookie})).status,404);
+  });
+  await t.test('human publish warns when --ttl is omitted and omits duplicate JSON',async()=>{
+    const runCli=async args=>{
+      try{return{code:0,...await exec(process.execPath,['scripts/publish-html.mjs',...args],{cwd:root,timeout:15000,env:{...process.env,HTML_PUBLISHER_URL:app.base,HTML_PUBLISHER_TOKEN:issued.data.token}})}}
+      catch(error){return{code:error.code,stdout:error.stdout||'',stderr:error.stderr||''};}
+    };
+    const res=await runCli(['publish','--no-clipboard','--title=HumanOutput',dir]);assert.equal(res.code,0,res.stderr);
+    assert.match(res.stderr,/--ttl omitted/);
+    assert.equal(res.stdout.trimStart().startsWith('{'),false,'human output does not dump a duplicate JSON blob');
+    assert.match(res.stdout,/^Published: /);
+    const editUrl=/Edit link \(keep private\): (\S+)/.exec(res.stdout)?.[1];
+    assert.ok(editUrl);
+    assert.equal((await runCli(['delete',editUrl])).code,0);
+  });
+});
+
+test('CLI rejects unknown flags and missing flag values with exit code 2, and accepts --flag=value',async t=>{
+  const runCli=async args=>{
+    try{return{code:0,...await exec(process.execPath,['scripts/publish-html.mjs',...args],{cwd:root,timeout:15000,env:{...process.env,HTML_PUBLISHER_URL:'http://127.0.0.1:1',HTML_PUBLISHER_TOKEN:'unused'}})}}
+    catch(error){return{code:error.code,stdout:error.stdout||'',stderr:error.stderr||''};}
+  };
+  for(const bad of [['--bogus','file.html'],['-z','file.html'],['--ttl'],['--ttl','--json'],['--json=true','file.html'],['--ttl=','file.html']]){
+    const r=await runCli(bad);
+    assert.equal(r.code,2,`expected exit 2 for ${bad.join(' ')}, got ${r.code}: ${r.stderr}`);
+    assert.match(r.stderr,/unknown option|needs a value|does not take a value/i);
+  }
+  const badTtl=await runCli(['--ttl=notaduration',input(t)]);
+  assert.equal(badTtl.code,1,'--flag=value parses the value and passes it to validation');
+  assert.match(badTtl.stderr,/invalid --ttl "notaduration"/);
 });

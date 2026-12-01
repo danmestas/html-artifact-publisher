@@ -1,6 +1,6 @@
 // Guest participation belongs to the first-party viewer, never the sandboxed page.
 // Keep private profiles out of browser storage and discard owner data on account changes.
-export function guestPanel({ artifact, info, account, current, manage, path, refresh, onIdentity, onSaved, onChoice, openIdentity }) {
+export function guestPanel({ artifact, info, account, current, manage, path, refresh, onIdentity, onSaved, onChoice, openIdentity, hasDraft }) {
   const $ = id => document.getElementById(id);
   let profile = null;
   // Which identity a new comment would carry: the reader's own deliberate
@@ -78,8 +78,11 @@ export function guestPanel({ artifact, info, account, current, manage, path, ref
       const canUseAccount = !!(viewer?.canUseAccount || state.canManage);
       $('useAccountIdentity').hidden = !discuss || !canUseAccount || identityChoice === 'account';
       $('useGuestIdentity').hidden = !discuss || identityChoice === 'guest';
-      $('identityAccountNote').hidden = !canUseAccount || identityChoice !== 'account';
-      $('identityAccountNote').textContent = 'Your signed-in account will be shown. Your permission to read and comment does not change.';
+      const canSwitch = !$('useAccountIdentity').hidden || !$('useGuestIdentity').hidden;
+      const draftWarning = canSwitch && hasDraft?.() ? ' Switching comment identity clears your unsent draft.' : '';
+      $('identityAccountNote').hidden = (!canUseAccount || identityChoice !== 'account') && !draftWarning;
+      $('identityAccountNote').textContent = (canUseAccount && identityChoice === 'account'
+        ? 'Your signed-in account will be shown. Your permission to read and comment does not change.' : '') + draftWarning;
     }
     // The compact line in the composing bubble describes the same identity.
     if ($('bubbleIdentity')) $('bubbleIdentity').textContent = `Commenting as ${identitySummary().label} · ${identitySummary().verified ? 'verified' : 'unverified'}`;
@@ -148,6 +151,13 @@ export function guestPanel({ artifact, info, account, current, manage, path, ref
   });
   $('identityDone').addEventListener('click', () => {
     if (!$('guestProfileForm').reportValidity()) return;
+    const name = $('guestName').value.trim();
+    const email = $('guestEmail').value.trim().toLowerCase();
+    const savedName = profile?.name && profile.name !== 'Guest' ? profile.name : '';
+    const savedEmail = profile?.email ?? '';
+    if (name !== savedName || email !== savedEmail) {
+      $('guestProfileStatus').textContent = 'Changes were not saved. Open Change and click Save comment identity to keep them.';
+    }
     setIdentityOpen(false);
     $('identityChange').focus({ preventScroll: true });
     render();

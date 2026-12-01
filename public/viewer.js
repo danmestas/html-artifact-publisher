@@ -648,6 +648,15 @@ function linkWith(token, at = '') {
   return location.origin + location.pathname + fragment({ token, at });
 }
 
+function submitOnModEnter(textarea, form) {
+  textarea.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !textarea.readOnly) {
+      e.preventDefault();
+      form.requestSubmit();
+    }
+  });
+}
+
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(props)) {
@@ -1117,6 +1126,7 @@ function messageBody(t, m, index, can) {
       // The form's own submit (Enter or the button) does the patch; the button
       // is a real submit button, so a click never falls through to nothing.
       editor.addEventListener('submit', event => { event.preventDefault(); submit(); });
+      submitOnModEnter(draft, editor);
     });
     item.append(edit);
   }
@@ -1301,6 +1311,7 @@ function replyForm(t) {
     const reply = text.value.trim();
     if (reply) change({ text: reply }, 'Posting…');
   });
+  submitOnModEnter(text, form);
   resolve.addEventListener('click', () => {
     const current = threads.find(item => item.uuid === t.uuid);
     if (current) change({ status: current.resolved ? 'Open' : 'Closed' }, current.resolved ? 'Reopening…' : 'Resolving…');
@@ -2356,8 +2367,14 @@ $('generalComment').addEventListener('click', () => {
     $('commentText').focus();
     return;
   }
-  selection = draftAnchor = '';
-  panelDraftContext = null;
+  if (selection) {
+    draftAnchor = selection;
+    panelDraftContext = selectionContext;
+  } else {
+    selection = draftAnchor = '';
+    panelDraftContext = null;
+  }
+  renderAnchor();
   openInspector('comments', 'draft');
   saveComposerDraft();
   $('commentText').focus();
@@ -2480,7 +2497,7 @@ async function postComment({ text, anchor, version, context, identity, status, b
     if (!fromBubble) panelDraftContext = null;
     saveDraft(binding, null);
     status.textContent = 'Posted.';
-    if (fromBubble) closeBubble(false, { keepPlacing: true });
+    if (fromBubble) closeBubble(false, { keepPlacing: false });
     await loadThreads();
     if (!scopeCurrent(scope, { allowGuestNaming: true })) return;
     posted = threads.find(t => t.uuid === result.ticketUuid);
@@ -2543,6 +2560,8 @@ $('commentForm').addEventListener('submit', e => {
 // typed, so a reload offers it back; an emptied composer drops its draft.
 $('commentText').addEventListener('input', saveComposerDraft);
 $('bubbleText').addEventListener('input', savePointDraft);
+submitOnModEnter($('commentText'), $('commentForm'));
+submitOnModEnter($('bubbleText'), $('commentBubble'));
 
 function renderVersions() {
   const count = info.timeline.length;
@@ -3637,6 +3656,8 @@ const guestUI = guestPanel({
   path: managePath,
   refresh: () => loadPeople(true),
   openIdentity: () => openInspector('comments'),
+  hasDraft: () => Boolean($('commentText').value.trim() || $('bubbleText').value.trim()
+    || [...document.querySelectorAll('#threadPanel .reply textarea, #threadPanel .message-editor textarea')].some(a => a.value?.trim())),
   // A draft belongs to one identity. The first naming of this reader adopts
   // what the tab wrote a moment ago (same person, now named); a change from
   // one real identity to another discards the old one's drafts entirely, so

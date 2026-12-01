@@ -215,6 +215,43 @@ test('dynamic viewer controls get their accessible names as attributes', () => {
   assert.match(source, /'aria-label': `Permission for \$\{personName\(user\)\}`/, 'permission controls still declare a name');
 });
 
+test('selection commenting preserves active selection, posting disarms placement mode, and Mod+Enter submits', () => {
+  const viewer = readFileSync(new URL('../public/viewer.js', import.meta.url), 'utf8');
+  const guest = readFileSync(new URL('../public/guest-panel.js', import.meta.url), 'utf8');
+  const viewerHtml = readFileSync(new URL('../public/viewer.html', import.meta.url), 'utf8');
+  const library = readFileSync(new URL('../public/library.js', import.meta.url), 'utf8');
+  const indexHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+
+  // Comment on selection keeps the active selection and context instead of clearing them.
+  const generalClick = /\$\('generalComment'\)\.addEventListener\('click',[\s\S]*?\n\}\);/.exec(viewer)?.[0];
+  assert.ok(generalClick, 'generalComment handler exists');
+  assert.match(generalClick, /if \(selection\) \{\s*draftAnchor = selection;\s*panelDraftContext = selectionContext;/);
+
+  // Posting from the bubble disarms placement mode so clicks on the page work again.
+  assert.match(viewer, /if \(fromBubble\) closeBubble\(false, \{ keepPlacing: false \}\);/);
+
+  // Cmd/Ctrl+Enter is wired to all four commenting composers.
+  assert.match(viewer, /submitOnModEnter\(\$\('commentText'\), \$\('commentForm'\)\);/);
+  assert.match(viewer, /submitOnModEnter\(\$\('bubbleText'\), \$\('commentBubble'\)\);/);
+  assert.match(viewer, /submitOnModEnter\(text, form\);/);
+  assert.match(viewer, /submitOnModEnter\(draft, editor\);/);
+
+  // Guest identity panel labels its dismiss button Close and warns about unsaved changes / draft clearing.
+  assert.match(viewerHtml, /id="identityDone"[^>]*>Close<\/button>/);
+  assert.match(guest, /Changes were not saved\./);
+  assert.match(guest, /Switching comment identity clears your unsent draft\./);
+
+  // Library session checks do not sign users out on transient network errors, and reauth is escapable.
+  const identityCheck = /async function checkLibraryIdentity\([\s\S]*?\n\}/.exec(library)?.[0];
+  assert.ok(identityCheck, 'checkLibraryIdentity exists');
+  assert.match(identityCheck, /response\.status === 401 \|\| response\.status === 403/);
+  assert.doesNotMatch(identityCheck.slice(identityCheck.indexOf('catch')), /showLogin\(\)/);
+  assert.match(indexHtml, /id="reauth-cancel"/);
+  assert.match(library, /if \(step === 'reauth' && user\?\.email\) \$\('login-email'\)\.value = user\.email;/);
+  assert.match(library, /'Resend link and code'/);
+  assert.match(library, /err\.status === 503 \|\| err\.status === 400/);
+});
+
 test('named access is cookie management; a capability link neither grants nor manages it', async () => {
   await withWorker({}, async ({ base, send, signIn, owner, account }) => {
     const creator = await signIn('owner@example.com');

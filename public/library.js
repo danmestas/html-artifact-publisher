@@ -275,6 +275,11 @@ async function checkLibraryIdentity({ shield = false } = {}) {
   if (shield) shieldLibrary();
   try {
     const response = await fetch('/api/session', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(10000) });
+    if (response.status === 401 || response.status === 403) {
+      if (check !== identityCheck || epoch !== accountEpoch) return;
+      user = null; adoptAccount(null); closeAccountMenu(); rememberLoginReturn(); loginState = 'form'; showLogin();
+      return;
+    }
     if (!response.ok) throw new Error('Account check failed');
     const { user: next } = await response.json();
     if (check !== identityCheck || epoch !== accountEpoch) return;
@@ -284,8 +289,8 @@ async function checkLibraryIdentity({ shield = false } = {}) {
     else { rememberLoginReturn(); loginState = 'form'; showLogin(); }
   } catch {
     if (check !== identityCheck || epoch !== accountEpoch) return;
-    user = null; adoptAccount(null); rememberLoginReturn(); loginState = 'form'; showLogin();
-    message('login-feedback', 'Could not verify the current account. Reload to try again.', 'error');
+    // Offline or transient timeout: unknown, not signed out. Keep the library open.
+    message('toast', 'Could not verify your session — check your connection and try again.', 'error');
   } finally {
     if (check === identityCheck) document.documentElement.removeAttribute('data-checking-account');
   }
@@ -349,8 +354,12 @@ function showLogin() {
     : 'We’ll email you a one-time link or an 8-digit code. No password.';
   $('login-description').hidden = step === 'sent';
   $('login-submit').textContent = step === 'expired' ? 'Email me a new link' : 'Email me a sign-in link';
+  $('reauth-cancel').hidden = !(step === 'reauth' && user && !loginToken);
   $('verify-button').textContent = loginReturnIsArtifact ? 'Continue to your artifact' : 'Continue to your library';
-  if ((step === 'expired' || step === 'reauth') && !$('login-email').value) { try { $('login-email').value = sessionStorage.getItem('artifact-login-email') || ''; } catch { /* optional */ } }
+  if ((step === 'expired' || step === 'reauth') && !$('login-email').value) {
+    if (step === 'reauth' && user?.email) $('login-email').value = user.email;
+    else { try { $('login-email').value = sessionStorage.getItem('artifact-login-email') || ''; } catch { /* optional */ } }
+  }
   if (form) $('login-email').focus();
   else if (step === 'verify') $('verify-button').focus();
   else if (step === 'sent') $('login-code').focus();
@@ -378,7 +387,7 @@ function startResendCountdown(seconds = 30) {
   clearTimeout(resendTimer);
   const tick = () => {
     b.disabled = left > 0;
-    b.textContent = left > 0 ? `Resend in 0:${String(left).padStart(2, '0')}` : 'Resend link';
+    b.textContent = left > 0 ? `Resend in 0:${String(left).padStart(2, '0')}` : 'Resend link and code';
     if (left-- > 0) resendTimer = setTimeout(tick, 1000);
   };
   tick();
@@ -392,20 +401,32 @@ function backToForm() {
   showLogin();
   $('login-email').focus();
 }
+function requestLinkError(err) {
+  if (err && (err.status === 503 || err.status === 400) && err.message) return err.message;
+  return 'The link could not be sent. Try again in a moment, or contact the person who invited you.';
+}
+$('reauth-cancel').addEventListener('click', () => {
+  if (!user) return;
+  reauthPending = false;
+  loginToken = '';
+  loginState = 'form';
+  message('login-feedback');
+  void showApp();
+});
 $('login-form').addEventListener('submit', async e => {
   e.preventDefault();
   const b = e.submitter;
   b.disabled = true;
   message('login-feedback');
   try { await requestLink($('login-email').value.trim()); }
-  catch { message('login-feedback', 'The link could not be sent. Try again in a moment, or contact the person who invited you.', 'error'); }
+  catch (err) { message('login-feedback', requestLinkError(err), 'error'); }
   finally { b.disabled = false; }
 });
 $('resend-link').addEventListener('click', async () => {
   $('resend-link').disabled = true;
   message('login-feedback');
   try { await requestLink(sentEmail); }
-  catch { message('login-feedback', 'The link could not be sent. Try again in a moment, or contact the person who invited you.', 'error'); $('resend-link').disabled = false; }
+  catch (err) { message('login-feedback', requestLinkError(err), 'error'); $('resend-link').disabled = false; }
 });
 $('sent-different-email').addEventListener('click', backToForm);
 // The server stored the destination when it issued this link or code and

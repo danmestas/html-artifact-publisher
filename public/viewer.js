@@ -333,8 +333,12 @@ function forgetAccount(previous = null) {
   sidebarUnavailable = true;
   setNav(false);
   $('navBtn').hidden = true;
+  shareTab = 'links';
+  cleanModeChecked = false;
+  $('shareTabs').hidden = true;
   $('peopleSection').hidden = true;
   $('publicationSection').hidden = true;
+  $('libraryLinkSlot').replaceChildren();
   $('peopleList').replaceChildren();
   guestUI.resetManagement();
   $('recentList').replaceChildren();
@@ -2844,7 +2848,7 @@ async function loadPeople(refetch = false) {
 }
 
 function renderPeople() {
-  $('peopleSection').hidden = !info?.canManage;
+  syncShareTabs();
   if (!info?.canManage) return;
   const busy = peopleLoading || peopleSaving;
   $('peopleError').textContent = peopleError;
@@ -2930,24 +2934,93 @@ $('peopleForm').addEventListener('submit', async e => {
 
 // ─── Share and export ──────────────────────────────────────────────────────
 
-/** One labelled, read-only value with a Copy button. */
-function shareRow(id, label, hint, value, { secret = false } = {}) {
-  const input = el('input', { id, readOnly: true, value });
+let shareTab = 'links'; // 'links' | 'people' | 'public'
+let shareShowUrls = false;
+let cleanModeChecked = false;
+let moreLinksOpen = false;
+let guestCount = 0;
+
+function syncShareTabs() {
+  const canManage = !!info?.canManage;
+  if (!canManage) shareTab = 'links';
+  $('shareTabs').hidden = !canManage;
+  const peopleTotal = people.grants.length + guestCount;
+  $('peopleTabCount').textContent = peopleTotal ? String(peopleTotal) : '';
+  const livePubs = publications.filter(p => p.status === 'live').length;
+  $('publicTabCount').textContent = livePubs ? String(livePubs) : '';
+  for (const [name, tabId, paneId] of [
+    ['links', 'shareTabLinks', 'linksSection'],
+    ['people', 'shareTabPeople', 'peopleSection'],
+    ['public', 'shareTabPublic', 'publicationSection'],
+  ]) {
+    const selected = canManage ? shareTab === name : name === 'links';
+    $(tabId).setAttribute('aria-selected', String(selected));
+    $(paneId).hidden = !selected;
+  }
+}
+
+for (const [tabId, name] of [['shareTabLinks', 'links'], ['shareTabPeople', 'people'], ['shareTabPublic', 'public']]) {
+  $(tabId).addEventListener('click', () => {
+    shareTab = name;
+    syncShareTabs();
+  });
+}
+$('shareTabs').addEventListener('keydown', e => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const tabs = ['shareTabLinks', 'shareTabPeople', 'shareTabPublic'];
+  const i = tabs.indexOf(document.activeElement?.id);
+  if (i < 0) return;
+  e.preventDefault();
+  const next = tabs[(i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+  $(next).click();
+  $(next).focus();
+});
+$('toggleShareUrls').addEventListener('click', () => {
+  shareShowUrls = !shareShowUrls;
+  $('toggleShareUrls').setAttribute('aria-pressed', String(shareShowUrls));
+  $('toggleShareUrls').textContent = shareShowUrls ? 'Hide URLs' : 'Show URLs';
+  renderShare();
+});
+
+function chevronSvg() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', '12');
+  svg.setAttribute('height', '12');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'm9 6 6 6-6 6');
+  svg.append(path);
+  return svg;
+}
+
+/** One compact labelled share row with a Copy button (URL input revealed on demand or clipboard fallback). */
+function shareRow(id, label, hint, value, { secret = false, qualifier = '' } = {}) {
+  const input = el('input', { id, readOnly: true, value, 'aria-label': `${label} URL` });
   const copy = el('button', { type: 'button', textContent: 'Copy' });
+  const copyWrap = el('div', { className: shareShowUrls ? 'copy urls-open' : 'copy' }, input, copy);
   copy.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(value);
       copy.textContent = 'Copied';
       setTimeout(() => { copy.textContent = 'Copy'; }, 1500);
     } catch {
+      copyWrap.classList.add('urls-open');
       input.select();
     }
   });
-  return el('div', { className: 'share-row' },
+  const tag = qualifier || (secret ? 'Private' : '');
+  const head = el('div', { className: 'share-row-top' },
     el('label', { htmlFor: id },
-      el('span', {}, label, secret ? el('span', { className: 'private', textContent: 'Private' }) : null),
+      el('span', {}, label, tag ? el('span', { className: 'private', textContent: `· ${tag}` }) : null),
       el('span', { className: 'hint', textContent: hint })),
-    el('div', { className: 'copy' }, input, copy));
+    shareShowUrls ? null : copyWrap);
+  return el('div', { className: 'share-row' }, head, shareShowUrls ? copyWrap : null);
 }
 
 /**
@@ -2957,9 +3030,9 @@ function shareRow(id, label, hint, value, { secret = false } = {}) {
  */
 let commentRenew = { state: 'idle', timer: 0, error: '' };
 function commentLinkRow() {
-  const row = shareRow('commentLink', 'Comment link', 'Can view every version and comment, not edit.', linkWith(info.commentToken), { secret: true });
+  const row = shareRow('commentLink', 'Comment link', 'Comment, attach files, resolve threads, and wake responders.', linkWith(info.commentToken), { secret: true });
   const label = { idle: commentRenew.error || 'New link', asking: 'Old link stops working. Replace?', busy: 'Replacing…' }[commentRenew.state];
-  const renew = el('button', { type: 'button', className: 'renew', textContent: label, disabled: commentRenew.state === 'busy' });
+  const renew = el('button', { type: 'button', className: 'renew text-btn', textContent: label, disabled: commentRenew.state === 'busy' });
   renew.addEventListener('click', async () => {
     clearTimeout(commentRenew.timer);
     if (commentRenew.state === 'idle') {
@@ -2977,50 +3050,33 @@ function commentLinkRow() {
     }
     renderShare();
   });
-  row.append(renew);
+  row.append(el('div', { className: 'share-row-actions' }, renew));
   return row;
 }
 
 let cleanLinkState = { state: 'idle', timer: 0, error: '' };
-function cleanLinkRow() {
-  if (!info.cleanToken) {
-    const busy = cleanLinkState.state === 'busy';
-    const create = el('button', {
-      id: 'createCleanLink',
-      type: 'button',
-      className: 'renew',
-      textContent: busy ? 'Creating…' : (cleanLinkState.error || 'Create clean link'),
-      disabled: busy,
-    });
-    create.addEventListener('click', async () => {
-      cleanLinkState = { state: 'busy', timer: 0, error: '' };
-      renderShare();
-      try {
-        info.cleanToken = (await art.newCleanLink()).cleanToken;
-        cleanLinkState = { state: 'idle', timer: 0, error: '' };
-      } catch (e) {
-        cleanLinkState = { state: 'idle', timer: 0, error: `Could not create: ${e.message}` };
-      }
-      renderShare();
-    });
-    return el('div', { className: 'share-row' },
-      el('label', { htmlFor: 'createCleanLink' },
-        el('span', {}, 'Clean read link'),
-        el('span', { className: 'hint', textContent: 'Optional view-only link to the latest version with no toolbar, version history, or comments.' })),
-      create);
-  }
-  const row = shareRow(
-    'cleanLink',
-    'Clean read link',
-    'View-only link to the latest version with no toolbar, version history, or comments.',
-    cleanLinkWith(info.cleanToken),
-  );
-  const label = { idle: cleanLinkState.error || 'New link', asking: 'Old link stops working. Replace?', busy: 'Working…' }[cleanLinkState.state];
-  const renew = el('button', { id: 'renewCleanLink', type: 'button', className: 'renew', textContent: label, disabled: cleanLinkState.state === 'busy' });
-  renew.addEventListener('click', async () => {
+function readLinkRow(readToken, canManageClean) {
+  const usingClean = canManageClean && cleanModeChecked && Boolean(info.cleanToken);
+  const url = usingClean ? cleanLinkWith(info.cleanToken) : linkWith(readToken);
+  const hint = usingClean
+    ? 'Latest version only · no toolbar, version history, or comments.'
+    : 'All versions and comments, no edit.';
+  const row = shareRow('readLink', 'Read link', hint, url, { qualifier: usingClean ? 'Clean' : '' });
+  if (!canManageClean) return row;
+
+  const busy = cleanLinkState.state === 'busy';
+  const checkbox = el('input', { id: 'cleanModeCheckbox', type: 'checkbox', checked: usingClean, disabled: busy });
+  checkbox.addEventListener('change', async () => {
     clearTimeout(cleanLinkState.timer);
-    if (cleanLinkState.state === 'idle') {
-      cleanLinkState = { state: 'asking', error: '', timer: setTimeout(() => { cleanLinkState = { state: 'idle', timer: 0, error: '' }; renderShare(); }, 10000) };
+    if (!checkbox.checked) {
+      cleanModeChecked = false;
+      cleanLinkState = { state: 'idle', timer: 0, error: '' };
+      renderShare();
+      return;
+    }
+    if (info.cleanToken) {
+      cleanModeChecked = true;
+      cleanLinkState = { state: 'idle', timer: 0, error: '' };
       renderShare();
       return;
     }
@@ -3028,34 +3084,80 @@ function cleanLinkRow() {
     renderShare();
     try {
       info.cleanToken = (await art.newCleanLink()).cleanToken;
+      cleanModeChecked = true;
       cleanLinkState = { state: 'idle', timer: 0, error: '' };
     } catch (e) {
-      cleanLinkState = { state: 'idle', timer: 0, error: `Could not replace: ${e.message}` };
+      cleanModeChecked = false;
+      cleanLinkState = { state: 'idle', timer: 0, error: `Could not enable clean link: ${e.message}` };
     }
     renderShare();
   });
-  const disable = el('button', { id: 'disableCleanLink', type: 'button', className: 'renew danger', textContent: 'Disable', disabled: cleanLinkState.state === 'busy' });
-  disable.addEventListener('click', async () => {
-    if (!(await confirmDialog({
-      title: 'Disable clean read link?',
-      body: 'Existing clean read links will stop working immediately. You can create a new one later.',
-      confirmLabel: 'Disable',
-      danger: true,
-    }))) return;
-    clearTimeout(cleanLinkState.timer);
-    cleanLinkState = { state: 'busy', timer: 0, error: '' };
-    renderShare();
-    try {
-      await art.revokeCleanLink();
-      delete info.cleanToken;
-      cleanLinkState = { state: 'idle', timer: 0, error: '' };
-    } catch (e) {
-      cleanLinkState = { state: 'idle', timer: 0, error: `Could not disable: ${e.message}` };
-    }
-    renderShare();
-  });
-  row.append(el('div', { className: 'share-row-actions' }, renew, disable));
+  const checkLabel = el('label', { className: 'clean-check', htmlFor: 'cleanModeCheckbox' },
+    checkbox,
+    document.createTextNode(busy ? 'Enabling clean link…' : 'Hide toolbar, history & comments'));
+  const checkRow = el('div', { className: 'clean-check-row' }, checkLabel);
+
+  if (usingClean) {
+    const label = { idle: cleanLinkState.error || 'New link', asking: 'Old link stops working. Replace?', busy: 'Working…' }[cleanLinkState.state];
+    const renew = el('button', { id: 'renewCleanLink', type: 'button', className: 'text-btn', textContent: label, disabled: busy });
+    renew.addEventListener('click', async () => {
+      clearTimeout(cleanLinkState.timer);
+      if (cleanLinkState.state === 'idle') {
+        cleanLinkState = { state: 'asking', error: '', timer: setTimeout(() => { cleanLinkState = { state: 'idle', timer: 0, error: '' }; renderShare(); }, 10000) };
+        renderShare();
+        return;
+      }
+      cleanLinkState = { state: 'busy', timer: 0, error: '' };
+      renderShare();
+      try {
+        info.cleanToken = (await art.newCleanLink()).cleanToken;
+        cleanLinkState = { state: 'idle', timer: 0, error: '' };
+      } catch (e) {
+        cleanLinkState = { state: 'idle', timer: 0, error: `Could not replace: ${e.message}` };
+      }
+      renderShare();
+    });
+    const disable = el('button', { id: 'disableCleanLink', type: 'button', className: 'text-btn danger', textContent: 'Disable', disabled: busy });
+    disable.addEventListener('click', async () => {
+      if (!(await confirmDialog({
+        title: 'Disable clean read link?',
+        body: 'Existing clean read links will stop working immediately. Ordinary read links are unchanged.',
+        confirmLabel: 'Disable',
+        danger: true,
+      }))) return;
+      clearTimeout(cleanLinkState.timer);
+      cleanLinkState = { state: 'busy', timer: 0, error: '' };
+      renderShare();
+      try {
+        await art.revokeCleanLink();
+        delete info.cleanToken;
+        cleanModeChecked = false;
+        cleanLinkState = { state: 'idle', timer: 0, error: '' };
+      } catch (e) {
+        cleanLinkState = { state: 'idle', timer: 0, error: `Could not disable: ${e.message}` };
+      }
+      renderShare();
+    });
+    checkRow.append(el('div', { className: 'share-row-actions' }, renew, disable));
+  }
+
+  const box = el('div', { className: 'clean-option', 'data-active': String(usingClean) }, checkRow);
+  if (!usingClean && cleanLinkState.error) {
+    box.append(el('p', { className: 'clean-note danger', textContent: cleanLinkState.error }));
+  } else if (!usingClean && info.cleanToken) {
+    box.append(el('p', { className: 'clean-note', textContent: 'Clean link is still active for recipients who already have it. Check the box to copy or disable it.' }));
+  }
+  row.append(box);
   return row;
+}
+
+function moreLinksDisclosure(rows, summaryLabel) {
+  if (!rows.length) return null;
+  const details = el('details', { className: 'more-links', open: moreLinksOpen },
+    el('summary', {}, chevronSvg(), document.createTextNode(summaryLabel)),
+    el('div', { className: 'more-links-body' }, ...rows));
+  details.addEventListener('toggle', () => { moreLinksOpen = details.open; });
+  return details;
 }
 
 let publications = [];
@@ -3137,6 +3239,7 @@ function renderPublications() {
   if (!publications.length) $('publicationList').append(el('p', { className: 'hint', textContent: publicationLoading ? 'Loading snapshots…' : 'No published snapshots.' }));
   $('publicationMore').hidden = !publicationCursor;
   $('publicationMore').disabled = publicationLoading || publicationBusy;
+  syncShareTabs();
 }
 
 async function loadPublications(append = false) {
@@ -3163,7 +3266,12 @@ $('publicationMore').addEventListener('click', () => loadPublications(true));
 $('publishPublic').addEventListener('click', async () => {
   if (publicationBusy || !info.canManage) return;
   const at = shown.checkin;
-  if (!confirm(`Make version ${shortId(at)} PUBLIC? Every file in this version, including images, scripts, and supporting files, will be available to anyone without signing in. Other versions and private page data are not included.`)) return;
+  if (!(await confirmDialog({
+    title: `Publish version ${shortId(at)} publicly?`,
+    body: 'Every file in this version, including images, scripts, and supporting files, will be available to anyone without signing in. Other versions, comments, and private page data are not included.',
+    confirmLabel: 'Publish snapshot',
+    danger: false,
+  }))) return;
   publicationBusy = true;
   renderShare();
   renderPublications();
@@ -3189,23 +3297,34 @@ $('publishPublic').addEventListener('click', async () => {
 
 function renderShare() {
   const can = controls(info);
-  // Named access and public snapshots belong to signed-in management only.
-  $('peopleSection').hidden = !info.canManage;
   guestUI.render();
-  $('publicationSection').hidden = !info.canManage;
   $('publishPublic').disabled = publicationBusy;
   $('publishPublic').textContent = publicationBusy ? 'Working…' : `Publish version ${shortId(shown.checkin)}`;
-  if (info.canManage) { renderPeople(); renderPublications(); }
+  if (info.canManage) {
+    $('libraryLinkSlot').replaceChildren(shareRow('libraryLink', 'Sign-in link',
+      'Only the owner, instance owner, and people with named access can open this link after signing in.',
+      location.origin + location.pathname));
+    renderPeople();
+    renderPublications();
+  } else {
+    $('libraryLinkSlot').replaceChildren();
+    syncShareTabs();
+  }
   if (!link.token) {
-    $('shareRows').replaceChildren(...[
-      shareRow('libraryLink', 'Library link',
+    const primary = [];
+    if (!info.canManage) {
+      primary.push(shareRow('libraryLink', 'Sign-in link',
         'Only the owner, instance owner, and people with named access can open this link after signing in.',
-        location.origin + location.pathname),
-      info.canManage && info.readToken
-        ? shareRow('readLink', 'Read link', 'Anyone with it can view every version and comment, but cannot edit.', linkWith(info.readToken))
-        : null,
-      can.edit ? cleanLinkRow() : null,
-      can.commentLink ? commentLinkRow() : null,
+        location.origin + location.pathname));
+    }
+    if (info.canManage && info.readToken) {
+      primary.push(readLinkRow(info.readToken, can.edit));
+    }
+    const more = [];
+    if (can.commentLink) more.push(commentLinkRow());
+    $('shareRows').replaceChildren(...[
+      ...primary,
+      moreLinksDisclosure(more, 'More links (Comment)'),
     ].filter(Boolean));
     $('shareFoot').textContent = info.canManage && info.readToken
       ? (info.expiresAt ? `Expires ${new Date(info.expiresAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}` : 'Does not expire')
@@ -3218,12 +3337,14 @@ function renderShare() {
   const readToken = writer ? info.readToken : reader ? link.token : null;
   const login = writer ? 'editor' : 'viewer';
   const clone = `fossil clone ${location.origin.replace('://', `://${login}:${link.token}@`)}/r/${art.id}`;
-  $('shareRows').replaceChildren(...[
-    readToken ? shareRow('readLink', 'Read link', 'Anyone with it can view every version.', linkWith(readToken)) : null,
-    writer ? cleanLinkRow() : null,
+  const more = [
     can.commentLink ? commentLinkRow() : null,
     writer ? shareRow('editLink', 'Edit link', 'Can publish new versions and delete. Share only with editors.', linkWith(link.token), { secret: true }) : null,
     writer || reader ? shareRow('cloneCmd', 'Clone with Fossil', writer ? 'The whole history, to edit locally and push back.' : 'The whole history, read-only.', clone, { secret: writer }) : null,
+  ].filter(Boolean);
+  $('shareRows').replaceChildren(...[
+    readToken ? readLinkRow(readToken, writer) : null,
+    moreLinksDisclosure(more, writer ? 'Private & developer links (Comment, Edit, Fossil)' : 'Developer link (Fossil clone)'),
   ].filter(Boolean));
   $('shareFoot').textContent = info.expiresAt
     ? `Expires ${new Date(info.expiresAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}`
@@ -3805,6 +3926,10 @@ const guestUI = guestPanel({
   openIdentity: () => openInspector('comments'),
   hasDraft: () => Boolean($('commentText').value.trim() || $('bubbleText').value.trim()
     || [...document.querySelectorAll('#threadPanel .reply textarea, #threadPanel .message-editor textarea')].some(a => a.value?.trim())),
+  onGuestsChanged(count) {
+    guestCount = count;
+    syncShareTabs();
+  },
   // A draft belongs to one identity. The first naming of this reader adopts
   // what the tab wrote a moment ago (same person, now named); a change from
   // one real identity to another discards the old one's drafts entirely, so

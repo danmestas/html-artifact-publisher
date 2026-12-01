@@ -1,6 +1,6 @@
 // Guest participation belongs to the first-party viewer, never the sandboxed page.
 // Keep private profiles out of browser storage and discard owner data on account changes.
-export function guestPanel({ artifact, info, account, current, manage, path, refresh, onIdentity, onSaved, onChoice, openIdentity, hasDraft }) {
+export function guestPanel({ artifact, info, account, current, manage, path, refresh, onIdentity, onSaved, onChoice, openIdentity, hasDraft, onGuestsChanged }) {
   const $ = id => document.getElementById(id);
   let profile = null;
   // Which identity a new comment would carry: the reader's own deliberate
@@ -59,6 +59,15 @@ export function guestPanel({ artifact, info, account, current, manage, path, ref
     $('identityChange').setAttribute('aria-expanded', String(open));
     if (open) $('guestName').focus({ preventScroll: true });
   }
+  function syncGuestVisibility() {
+    const state = info();
+    const list = $('guestList');
+    const status = $('guestManagementStatus')?.textContent ?? '';
+    const hasRows = (list?.childElementCount ?? 0) > 0;
+    const hasError = Boolean(status && status !== 'Loading participants…' && status !== 'No guest participants yet.');
+    $('guestManagement').hidden = !state?.guestDiscussion || !state.canManage || (!hasRows && !hasError);
+    onGuestsChanged?.(list?.childElementCount ?? 0);
+  }
   function render() {
     const state = info();
     const discuss = !!state?.guestDiscussion;
@@ -67,7 +76,7 @@ export function guestPanel({ artifact, info, account, current, manage, path, ref
     // may carry a guest identity, not just a read link: a comment/edit-link
     // holder who identifies gets owned messages too.
     if (!discuss || !(state.canComment ?? true)) $('guestProfile').hidden = true;
-    $('guestManagement').hidden = !state?.guestDiscussion || !state.canManage;
+    syncGuestVisibility();
     $('claimGuest').disabled = !profile || busy;
     const line = $('identityLine');
     if (line) {
@@ -94,6 +103,7 @@ export function guestPanel({ artifact, info, account, current, manage, path, ref
     $('guestList').replaceChildren();
     $('guestManagementStatus').textContent = '';
     $('moreGuests').hidden = true;
+    onGuestsChanged?.(0);
   }
   async function loadProfile() {
     if (!identityInitialized) {
@@ -253,6 +263,7 @@ export function guestPanel({ artifact, info, account, current, manage, path, ref
       cursor = result.nextCursor || '';
       $('moreGuests').hidden = !cursor;
       $('guestManagementStatus').textContent = $('guestList').childElementCount ? '' : 'No guest participants yet.';
+      syncGuestVisibility();
     } catch (error) {
       const stillOwner = await current(owner);
       if (sequence !== request) return;
@@ -262,11 +273,12 @@ export function guestPanel({ artifact, info, account, current, manage, path, ref
       $('guestList').replaceChildren();
       $('moreGuests').hidden = true;
       if (stillOwner) $('guestManagementStatus').textContent = `Could not load participants: ${error.message}`;
+      syncGuestVisibility();
     } finally {
       if (!revalidateOnly) visibleLoads--;
     }
   }
-  $('refreshGuests').addEventListener('click', () => loadGuests());
+  $('refreshGuests')?.addEventListener('click', () => loadGuests());
   $('moreGuests').addEventListener('click', () => loadGuests(true));
   return {
     render, loadProfile, ensureProfile, loadGuests, resetManagement,

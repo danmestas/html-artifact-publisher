@@ -258,10 +258,18 @@ test('viewer separates Export from Share, standardizes dialog confirmations, and
   const viewerCss = readFileSync(new URL('../public/viewer.css', import.meta.url), 'utf8');
   const libraryJs = readFileSync(new URL('../public/library.js', import.meta.url), 'utf8');
 
-  // Export has its own toolbar popover; Share leads with Link access and uses consistent Unpublish copy.
+  // Export has its own toolbar popover; Share uses 3 tabs, nests clean link under Read link, and uses consistent Unpublish copy.
   assert.match(viewerHtml, /id="exportBtn"[^>]*aria-controls="exportMenu"/);
   assert.doesNotMatch(viewerHtml, /id="exportTab"/);
   assert.ok(viewerHtml.indexOf('id="linksSection"') < viewerHtml.indexOf('id="peopleSection"'));
+  for (const id of ['shareTabs', 'shareTabLinks', 'shareTabPeople', 'shareTabPublic', 'libraryLinkSlot', 'toggleShareUrls']) {
+    assert.match(viewerHtml, new RegExp(`id="${id}"`), `share menu includes #${id}`);
+  }
+  assert.ok(viewerHtml.indexOf('id="libraryLinkSlot"') > viewerHtml.indexOf('id="peopleSection"'), 'Library link lives in People tab');
+  assert.ok(!viewerHtml.includes('id="refreshGuests"'), 'no manual Refresh participants button');
+  assert.match(viewerJs, /cleanModeCheckbox/, 'Read link includes clean-link checkbox');
+  assert.match(viewerJs, /className: 'more-links'/, 'secondary links collapse under More links disclosure');
+  assert.ok(!viewerJs.includes('Make version ${shortId(at)} PUBLIC?'), 'Publish snapshot uses confirmDialog instead of native confirm()');
   assert.match(viewerHtml, /id="downloadFilesBtn"[^>]*>Download ZIP<\/button>/);
   assert.match(viewerHtml, /id="confirmDialog"/);
   assert.match(viewerJs, /textContent: 'Unpublish'/);

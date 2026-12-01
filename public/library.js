@@ -936,8 +936,7 @@ function renderPageControls(loading = false) {
       jump.setCustomValidity('');
       if (destination !== page) goToPage(destination, pageState.pageSize, { pager: position, control: 'jump' });
     });
-    if (position === 'top') nav.append(rangeLine, ...(range.pages > 1 ? [form] : []));
-    else nav.append(rangeLine, ...(range.pages > 1 ? [links] : []), node('div', { className: 'page-options' }, sizeLabel, ...(range.pages > 1 ? [form] : [])));
+    nav.append(rangeLine, ...(range.pages > 1 ? [links] : []), node('div', { className: 'page-options' }, sizeLabel, ...(range.pages > 1 ? [form] : [])));
     nav.setAttribute('aria-busy', String(loading));
   }
 }
@@ -1128,12 +1127,11 @@ async function loadPage(options = {}) {
     else b.removeAttribute('aria-current');
   });
   $('filters').hidden = !library && !inventory && view !== 'people' && view !== 'activity';
-  // The library keeps a visible sort; inventory sort belongs with its other
-  // filters inside the labeled Filters popover.
+  // Keep Sort visible in the toolbar for both Library and Inventory.
   $('sort-field').hidden = !library && !inventory;
-  (inventory ? $('filter-sort-slot') : $('sort-slot')).append($('sort-field'));
-  $('sort-label').className = inventory ? 'field-label' : 'sr-only';
-  $('filter-sort-slot').hidden = !inventory;
+  $('sort-slot').append($('sort-field'));
+  $('sort-label').className = 'sr-only';
+  $('filter-sort-slot').hidden = true;
   const searchLabel = view === 'people' ? 'Search people' : view === 'activity' ? 'Search activity' : 'Search artifacts';
   $('search-label').textContent = searchLabel;
   // The library's search stays a plain, labeled field; people/activity keep a
@@ -1463,7 +1461,7 @@ function renderArtifacts(items, inventory, append = false) {
     const searchEmpty = !!state.q && !inventory;
     const scope = { mine: 'Created by me', shared: 'Shared with me', starred: 'Starred', archived: 'Archived' }[state.view] || 'every artifact you can open';
     const emptyBlock = empty(filtered ? 'No matching artifacts' : inventory ? 'No artifacts in this instance' : state.view === 'starred' ? 'Keep your favorites close' : 'Your shelf is ready',
-      filtered ? (searchEmpty ? `Nothing in ${scope} matched. Search looks at titles and page content${state.view === 'archived' ? '.' : '; archived work is searched in Archived.'}` : 'Try a different search or clear your filters.') : inventory ? 'Artifacts published by members appear here, including private and archived work. Expired content is permanently deleted.' : state.view === 'starred' ? 'Open an artifact’s menu and choose Star artifact.' : 'Publish an HTML page and the files it uses, or find work shared with you here.');
+      filtered ? (searchEmpty ? `Nothing in ${scope} matched. Search looks at titles and page content${state.view === 'archived' ? '.' : '; archived work is searched in Archived.'}` : 'Try a different search or clear your filters.') : inventory ? 'Artifacts published by members appear here, including private and archived work. Expired content is permanently deleted.' : state.view === 'starred' ? 'Click the ☆ button on any artifact to star it.' : 'Publish an HTML page and the files it uses, or find work shared with you here.');
     $('content').replaceChildren(emptyBlock);
     if (searchEmpty && state.view !== 'archived') emptyBlock.append(searchEmptyNote());
     return;
@@ -1983,20 +1981,20 @@ function formField(form, label, control) {
   form.append(node('label', { htmlFor: control.id, textContent: label }), control);
   return control;
 }
-function submit(form, text, action, danger = false) {
+function submit(form, text, action, danger = false, taskOptions = {}) {
   const b = node('button', { type: 'submit', className: `${danger ? 'danger' : 'primary'} full`, textContent: text });
   form.append(b);
-  form.addEventListener('submit', e => { e.preventDefault(); dialogTask(action); });
+  form.addEventListener('submit', e => { e.preventDefault(); dialogTask(action, taskOptions); });
   return b;
 }
-function confirmAction(title, text, actionName, action, danger = false) {
+function confirmAction(title, text, actionName, action, danger = false, taskOptions = {}) {
   const form = node('form');
   form.append(node('p', { textContent: text }));
   const cancel = button('Cancel', () => closeDialog());
   const actions = node('div', { className: 'actions' }, cancel);
   const confirm = node('button', { type: 'submit', className: danger ? 'danger' : 'primary', textContent: actionName });
   actions.append(confirm); form.append(actions);
-  form.addEventListener('submit', e => { e.preventDefault(); dialogTask(action); });
+  form.addEventListener('submit', e => { e.preventDefault(); dialogTask(action, taskOptions); });
   openDialog(title, form);
   cancel.focus();
 }
@@ -2106,7 +2104,8 @@ async function openSharing(item) {
       const remove = button('×', () => confirmAction('Remove named access?', `${grant.email} will lose named access to “${item.title}”. Existing capability links will still work.`, 'Remove access', async () => {
         await api(`/api/artifacts/${encodeURIComponent(item.id)}/sharing`, { method: 'PUT', body: { userId: grant.userId, permission: null } });
         notify('Named access removed.');
-      }), 'icon-button');
+        await openSharing(item);
+      }, false, { close: false, reload: true }), 'icon-button');
       remove.setAttribute('aria-label', `Remove access for ${grant.email}`);
       grants.append(node('div', { className: 'grant' }, node('div', { className: 'identity' }, node('strong', { textContent: grant.name || grant.email }), node('small', { textContent: grant.email + (grant.status === 'invited' ? ' · Invited — waiting for sign-in' : grant.status === 'disabled' ? ' · Suspended' : '') })), permission, remove));
     }
@@ -2123,7 +2122,8 @@ async function openSharing(item) {
       submit(form, 'Grant access', async () => {
         await api(`/api/artifacts/${encodeURIComponent(item.id)}/sharing`, { method: 'PUT', body: { userId: person.value, permission: permission.value } });
         notify('Access granted.');
-      });
+        await openSharing(item);
+      }, false, { close: false, reload: true });
       body.append(form, node('p', { className: 'explain', textContent: 'Invited people can be added now. Their access becomes usable when they complete sign-in. Suspended accounts cannot receive new access.' }));
     } else body.append(node('p', { className: 'explain', textContent: 'No other invited or active members are available to add. The instance owner can invite more people.' }));
   } catch (err) {
@@ -2206,13 +2206,18 @@ function withEntry(files) {
 }
 function openUpload() {
   const form = node('form');
-  form.append(node('p', { className: 'muted', textContent: 'Choose an HTML page, or the page with the files it uses: images, styles, scripts, fonts, video, and data such as .wasm modules or SQLite databases. The page must be index.html or the only HTML file. It will be private to you and the instance owner, with no expiration.' }));
+  form.append(node('p', { className: 'muted', textContent: 'Choose an HTML page, or the page with the files it uses: images, styles, scripts, fonts, video, and data such as .wasm modules or SQLite databases. The page must be index.html or the only HTML file. It will be private to you and the instance owner.' }));
   const files = formField(form, 'Files', node('input', { id: 'upload-files', type: 'file', multiple: true }));
   const folder = formField(form, 'Or a whole folder', node('input', { id: 'upload-folder', type: 'file' }));
   folder.webkitdirectory = true;
   const chosen = node('p', { className: 'tiny', role: 'status' });
   form.append(chosen);
   const title = formField(form, 'Artifact title', node('input', { id: 'upload-title', required: true, maxLength: 200 }));
+  const ttl = formField(form, 'Lifespan', node('select', { id: 'upload-ttl' },
+    node('option', { value: 'never', textContent: 'Never expires (for sharing or reference)' }),
+    node('option', { value: '86400', textContent: '24 hours (short-lived / sign-off)' }),
+    node('option', { value: '604800', textContent: '7 days' }),
+    node('option', { value: '2592000', textContent: '30 days' })));
   let selection = [];
   for (const [input, other] of [[files, folder], [folder, files]]) input.addEventListener('change', () => {
     other.value = '';
@@ -2221,6 +2226,21 @@ function openUpload() {
     chosen.textContent = selection.length ? `${selection.length} file${selection.length === 1 ? '' : 's'}, ${size < 1048576 ? `${Math.ceil(size / 1024)} KB` : `${(size / 1048576).toFixed(1)} MB`}` : '';
     const first = selection[0];
     if (!title.value && first) title.value = (first.webkitRelativePath ? first.webkitRelativePath.split('/')[0] : first.name.replace(/\.[^.]*$/, '')).slice(0, 200);
+    message('dialog-error');
+    if (selection.length) {
+      const names = selection.map(f => (f.webkitRelativePath ? f.webkitRelativePath.split('/').slice(1).join('/') : f.name)).filter(p => p && !/(^|\/)\./.test(p));
+      const hasIndex = names.includes('index.html');
+      const rootHtml = names.filter(p => /\.html?$/i.test(p) && !p.includes('/'));
+      if (!hasIndex && rootHtml.length !== 1) {
+        message('dialog-error', rootHtml.length ? 'Several HTML files were chosen: name the page index.html.' : 'Choose an HTML page (.html), with any files it uses.');
+      } else {
+        const inlineEstimate = selection.reduce((n, f) => {
+          const p = f.webkitRelativePath ? f.webkitRelativePath.split('/').slice(1).join('/') : f.name;
+          return n + (p && !/(^|\/)\./.test(p) && f.size <= 256 * 1024 && /\.(?:html?|css|m?js|json|svg|txt|md|csv)$/i.test(p) ? f.size : 0);
+        }, 0);
+        if (inlineEstimate > 7 * 1024 * 1024) message('dialog-error', 'The HTML, CSS and other text files must be no larger than 7 MB together.');
+      }
+    }
   });
   submit(form, 'Publish artifact', async () => {
     if (!selection.length) throw new Error('Choose the files to publish.');
@@ -2234,7 +2254,8 @@ function openUpload() {
     if (inline > 7 * 1024 * 1024) throw new Error('The HTML, CSS and other text files must be no larger than 7 MB together.');
     const stored = await withBlobs(picked, '/api/blobs', '', path => { chosen.textContent = `Uploading ${path}…`; });
     chosen.textContent = 'Publishing…';
-    await api('/api/artifacts', { method: 'POST', body: { title: trimmed, ttlSeconds: null, files: encodeFiles(stored) } });
+    const ttlSeconds = ttl.value === 'never' ? null : Number(ttl.value);
+    await api('/api/artifacts', { method: 'POST', body: { title: trimmed, ttlSeconds, files: encodeFiles(stored) } });
     state.view = 'mine'; state.q = ''; state.sort = state.sort === 'relevance' ? 'recent' : state.sort; sortChosen = false; resetPagination(); writeUrl();
     notify('Artifact published. Find it in Created by me.');
   });

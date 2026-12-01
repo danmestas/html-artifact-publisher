@@ -64,7 +64,7 @@ test('Save HTML creates an inert portable rendered document that prints fully of
     assert.equal(token(), 'P5'); const width = Number(token()), height = Number(token()); assert.equal(token(), '255'); pos++;
     const pixels = gray.subarray(pos, pos + width * height);
     assert.ok(pixels.some(value => value < 80) && pixels.some(value => value > 180), 'native print keeps readable foreground/background contrast, not dark text on the cached dark backdrop');
-    await run('click', '#shareBtn'); await run('click', '#exportTab');
+    await run('click', '#exportBtn');
     assert.equal(await evaluate('!!document.getElementById("saveHtmlBtn")'), true, 'readers have a rendered HTML save action');
     const beforeForged = new Set(readdirSync(output));
     const controller = await frameEval((await run('get', 'cdp-url')).trim());
@@ -74,8 +74,7 @@ test('Save HTML creates an inert portable rendered document that prints fully of
     await run('click', '#renderedCopyCancel');
     assert.equal(readdirSync(output).some(name => !beforeForged.has(name) && name.endsWith('.html')), false,
       'an artifact cannot turn an unrelated click into a parent download without parent confirmation');
-    if (await evaluate('document.getElementById("shareMenu").hidden')) await run('click', '#shareBtn');
-    await run('click', '#exportTab');
+    if (await evaluate('document.getElementById("exportMenu").hidden')) await run('click', '#exportBtn');
     const before = new Set(readdirSync(output));
     await run('click', '#saveHtmlBtn');
     await run('wait', '#renderedCopyDownload'); await nativeClick('#renderedCopyDownload');
@@ -131,8 +130,8 @@ test('Save HTML creates an inert portable rendered document that prints fully of
       window.open=()=>({opener:window,location:{replace:url=>{window.__printResult.url=url},get protocol(){return new URL(window.__printResult.url).protocol}},document:{readyState:'complete'},get closed(){return window.__printResult.closed},close(){window.__printResult.closed=true},focus(){},print(){window.__printResult.printed=true}});
       return true;
     })()`);
-    if (await evaluate('document.getElementById("shareMenu").hidden')) await run('click', '#shareBtn');
-    await run('click', '#exportTab'); await run('click', '#printCopyBtn');
+    if (await evaluate('document.getElementById("exportMenu").hidden')) await run('click', '#exportBtn');
+    await run('click', '#printCopyBtn');
     await run('wait', '--fn', 'window.__printResult.printed || window.__printResult.closed');
     assert.equal(await evaluate('window.__printResult.printed'), true, 'Print invokes the browser only after preparing its standalone document');
     const printUrl = await evaluate('window.__printResult.url');

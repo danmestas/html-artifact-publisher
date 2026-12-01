@@ -323,7 +323,7 @@ function forgetAccount(previous = null) {
   people = { grants: [], users: [], ownerId: '' };
   peopleLoaded = false;
   $('peopleForm').reset();
-  for (const id of ['renameDialog', 'expirationDialog']) {
+  for (const id of ['renameDialog', 'expirationDialog', 'confirmDialog']) {
     const dialog = $(id);
     if (dialog.open) dialog.close();
     dialog.querySelector('form')?.reset();
@@ -2631,7 +2631,7 @@ function clearReauth() {
 const managePath = suffix => `/api/artifacts/${encodeURIComponent(art.id)}/${suffix}`;
 
 function dialogClose(dialog) { if (dialog.open) dialog.close(); }
-for (const dialog of [$('renameDialog'), $('expirationDialog')]) {
+for (const dialog of [$('renameDialog'), $('expirationDialog'), $('confirmDialog')]) {
   dialog.addEventListener('click', e => { if (e.target === dialog) dialogClose(dialog); });
   for (const button of dialog.querySelectorAll('[data-close]')) button.addEventListener('click', () => dialogClose(dialog));
 }
@@ -2724,22 +2724,75 @@ $('expirationForm').addEventListener('submit', async e => {
   }
 });
 
+function confirmDialog({ title, body, confirmLabel, danger = false, typed = '' }) {
+  return new Promise(resolve => {
+    const dialog = $('confirmDialog');
+    const form = $('confirmForm');
+    const input = $('confirmTyped');
+    const status = $('confirmStatus');
+    const submit = $('confirmSubmit');
+    $('confirmHeading').textContent = title;
+    $('confirmBody').textContent = body;
+    submit.textContent = confirmLabel;
+    submit.className = danger ? 'danger' : 'primary';
+    $('confirmTypedLabel').hidden = !typed;
+    $('confirmTypedPrompt').textContent = typed ? `Type ${typed} to confirm` : '';
+    input.required = !!typed;
+    input.value = '';
+    status.hidden = true;
+    status.textContent = '';
+    let settled = false;
+    const finish = ok => {
+      if (settled) return;
+      settled = true;
+      form.removeEventListener('submit', onSubmit);
+      dialog.removeEventListener('close', onClose);
+      if (dialog.open) dialogClose(dialog);
+      resolve(ok);
+    };
+    const onSubmit = e => {
+      e.preventDefault();
+      if (typed && input.value.trim() !== typed) {
+        status.textContent = `Type ${typed} to confirm.`;
+        status.hidden = false;
+        input.focus();
+        return;
+      }
+      finish(true);
+    };
+    const onClose = () => finish(false);
+    form.addEventListener('submit', onSubmit);
+    dialog.addEventListener('close', onClose);
+    dialog.showModal();
+    $('confirmCancel').focus();
+  });
+}
+
 $('archiveBtn').addEventListener('click', async () => {
   closePopovers();
   if (!info.canManage) return;
   // The artifact info carries no archive flag, so archive is a one-way action
   // here; Archived in the library is where it is restored.
-  if (!confirm(`Archive “${info.title}”? It leaves the library but its links keep working. Restore it from Archived in the library.`)) return;
+  const ok = await confirmDialog({
+    title: 'Archive artifact',
+    body: `Archive “${info.title}”? It leaves the library, but its links keep working. You can restore it from Archived in the library.`,
+    confirmLabel: 'Archive',
+  });
+  if (!ok) return;
   const button = $('archiveBtn');
   button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
   try {
     await manageRequest(managePath('manage'), { method: 'PATCH', body: { archived: true } });
+    button.textContent = 'Archived';
+    button.title = 'Archived — restore from Archived in the library';
     notice('Archived. It leaves the library and its links keep working.');
     loadLibrary(true);
   } catch (err) {
+    button.disabled = false;
     notice(`Could not archive: ${err.message}`);
   } finally {
-    button.disabled = false;
+    button.removeAttribute('aria-busy');
   }
 });
 
@@ -2969,20 +3022,26 @@ function renderPublications() {
       : el('div', { className: 'share-row' }, el('strong', { textContent: label }), el('span', { className: 'hint', textContent: hint }));
     const actions = el('div', { className: 'publication-actions' });
     if (live) actions.append(el('a', { textContent: 'Open', href: publication.url, target: '_blank', rel: 'noopener noreferrer' }));
-    const remove = el('button', { type: 'button', className: 'danger', textContent: 'Delete', disabled: publicationBusy });
+    const remove = el('button', { type: 'button', className: 'danger', textContent: 'Unpublish', disabled: publicationBusy });
     remove.addEventListener('click', async () => {
       if (publicationBusy || !info.canManage) return;
-      if (!confirm(`Unpublish snapshot ${shortId(publication.checkin)}? Its public link will stop working. The private artifact and history will not change. Copies already downloaded cannot be recalled.`)) return;
+      const ok = await confirmDialog({
+        title: 'Unpublish public snapshot',
+        body: `Unpublish snapshot ${shortId(publication.checkin)}? Its public link will stop working. The private artifact and history will not change. Copies already downloaded cannot be recalled.`,
+        confirmLabel: 'Unpublish',
+        danger: true,
+      });
+      if (!ok) return;
       publicationBusy = true;
       renderShare();
       renderPublications();
-      publicationStatus('Deleting public snapshot…');
+      publicationStatus('Unpublishing public snapshot…');
       const epoch = identityEpoch, owner = accountId;
       try {
         await publicationRequest(`/api/publications/${encodeURIComponent(publication.id)}`, { method: 'DELETE' });
         if (!stillCurrent(epoch, owner)) return;
         publications = publications.filter(item => item.id !== publication.id);
-        publicationStatus('Public snapshot deleted. The private artifact is unchanged.');
+        publicationStatus('Public snapshot unpublished. The private artifact is unchanged.');
       } catch (e) {
         if (!stillCurrent(epoch, owner)) return;
         publicationStatus(e.message, true);
@@ -3088,7 +3147,7 @@ function renderShare() {
 }
 
 // ─── Popovers: one open at a time; Escape or a click elsewhere closes it ────
-const popovers = [['titleBtn', 'titleMenu'], ['shareBtn', 'shareMenu'], ['moreBtn', 'moreMenu']];
+const popovers = [['titleBtn', 'titleMenu'], ['exportBtn', 'exportMenu'], ['shareBtn', 'shareMenu'], ['moreBtn', 'moreMenu']];
 function closePopovers(except, { keepPlacement = false } = {}) {
   if (except !== 'inspector') closeInspector();
   if (!keepPlacement) setPlacement(false);
@@ -3106,11 +3165,11 @@ for (const [btn, menu] of popovers) {
     $(menu).hidden = !open;
     $(btn).setAttribute('aria-expanded', String(open));
     if (open && menu === 'shareMenu') {
-      shareTab('share');
       loadPublications();
       loadPeople();
       guestUI.loadGuests();
     }
+    if (open && menu === 'exportMenu') closeInspector();
   });
   $(menu).addEventListener('click', e => e.stopPropagation());
   const items = () => [...$(menu).querySelectorAll('button:not(:disabled), a[href], select')].filter(n => n.getClientRects().length);
@@ -3137,25 +3196,6 @@ document.addEventListener('keydown', e => {
     if (open) $(open[0]).focus();
   }
 });
-
-function shareTab(which, focus = false) {
-  for (const name of ['share', 'export']) {
-    const active = name === which;
-    $(`${name}Tab`).setAttribute('aria-selected', String(active));
-    $(`${name}Tab`).tabIndex = active ? 0 : -1;
-    $(`${name}Pane`).hidden = !active;
-  }
-  if (focus) $(`${which}Tab`).focus();
-  if (which === 'export') closeInspector();
-}
-for (const name of ['share', 'export']) {
-  $(`${name}Tab`).addEventListener('click', () => shareTab(name));
-  $(`${name}Tab`).addEventListener('keydown', e => {
-    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
-    e.preventDefault();
-    shareTab(e.key === 'Home' ? 'share' : e.key === 'End' ? 'export' : name === 'share' ? 'export' : 'share', true);
-  });
-}
 
 // ─── The library sidebar: an optional, honest map of the reader's library ──
 //
@@ -3323,8 +3363,15 @@ $('backLibrary').addEventListener('click', e => confirmLeave(e));
 // ─── Restore, delete, upload, download ─────────────────────────────────────
 
 $('restoreBtn').addEventListener('click', async () => {
+  const ok = await confirmDialog({
+    title: `Restore version ${shortId(shown.checkin)}`,
+    body: `Publish a new latest version using the files from ${shortId(shown.checkin)}? Previous versions stay in history. Files added in newer versions are kept alongside the restored files.`,
+    confirmLabel: 'Restore this version',
+  });
+  if (!ok) return;
   const btn = $('restoreBtn');
   btn.disabled = true;
+  btn.setAttribute('aria-busy', 'true');
   try {
     // Re-commits this version's files on top of the tip; files added since stay.
     await art.publish(info.tip, shown.files, `Restore ${shortId(shown.checkin)}`);
@@ -3334,20 +3381,32 @@ $('restoreBtn').addEventListener('click', async () => {
     $('oldText').textContent = e instanceof ConflictError
       ? 'Someone published while you were looking. Open the latest version and try again.'
       : `Could not restore: ${e.message}`;
+  } finally {
+    btn.removeAttribute('aria-busy');
   }
 });
 
 $('deleteBtn').addEventListener('click', async () => {
   closePopovers();
-  if (!confirm(`Delete the private artifact “${info.title}” and its whole history? Private collaboration links will stop working. Published public snapshots remain available until explicitly unpublished.`)) return;
+  const ok = await confirmDialog({
+    title: 'Delete artifact',
+    body: `Permanently delete “${info.title}” and its whole history? Private collaboration links will stop working. Published public snapshots remain available until explicitly unpublished. This cannot be undone.`,
+    confirmLabel: 'Permanently delete artifact',
+    danger: true,
+    typed: 'DELETE',
+  });
+  if (!ok) return;
   const button = $('deleteBtn');
   button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
   try {
     await art.remove();
     location.replace('/');
   } catch (e) {
     button.disabled = false;
     notice(`Could not delete: ${e.message}`);
+  } finally {
+    button.removeAttribute('aria-busy');
   }
 });
 

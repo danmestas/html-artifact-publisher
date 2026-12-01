@@ -66,7 +66,7 @@ test('first account discovery cannot cancel an independently authorized reader c
     assert.equal(await evaluate('location.pathname'),'/v/'+artifact.id,'the same tab loaded the intended viewer');
     assert.equal(await evaluate('window.__initialAccountHandled'),false,'the capability document loads before account discovery');
     await evaluate('window.__holdCopyInfo=true;true');
-    await run('click','#shareBtn');await run('click','#exportTab');await run('click','#saveHtmlBtn');
+    await run('click','#exportBtn');await run('click','#saveHtmlBtn');
     await run('wait','--fn','typeof window.__releaseCopyInfo==="function"');
     await evaluate('window.__releaseSessions();true');await run('wait','--fn','window.__initialAccountHandled');
     await evaluate('window.__releaseCopyInfo();true');

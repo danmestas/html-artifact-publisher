@@ -702,6 +702,7 @@ export async function viewerQA({ base, a, api, output, attach }) {
     assert.ok((await download('#downloadFilesBtn')).includes(Buffer.from('version.txt')), 'artifact details downloads files added in the latest version');
     await run('click', '#shareBtn');
     // Replacing the comment link takes two clicks and cuts off the old one.
+    await press('#shareRows details.more-links summary');
     const leaked = await evaluate(`document.getElementById('commentLink').value.split('#')[1]`);
     await press('#shareRows .renew');
     assert.equal(await evaluate(`document.getElementById('commentLink').value.split('#')[1]`), leaked, 'one click only asks');

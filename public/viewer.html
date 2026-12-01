@@ -97,16 +97,26 @@
       </span>
     </button>
     <div id="shareMenu" class="popover share" role="dialog" aria-label="Share artifact" hidden>
+      <div id="shareTabs" class="share-tabs" role="tablist" aria-label="Share sections" hidden>
+        <button id="shareTabLinks" type="button" role="tab" aria-selected="true" aria-controls="linksSection">Links</button>
+        <button id="shareTabPeople" type="button" role="tab" aria-selected="false" aria-controls="peopleSection">People <span id="peopleTabCount" class="tab-count"></span></button>
+        <button id="shareTabPublic" type="button" role="tab" aria-selected="false" aria-controls="publicationSection">Public <span id="publicTabCount" class="tab-count"></span></button>
+      </div>
       <div id="sharePane">
-        <section id="linksSection" class="links-section" aria-labelledby="linksHeading">
-          <h2 id="linksHeading">Link access</h2>
-          <p class="hint links-hint">Capability links work on their own, without signing in. These are different from named access and from public snapshots. Link previews show only the title and topic icon.</p>
+        <section id="linksSection" class="links-section" role="tabpanel" aria-labelledby="shareTabLinks">
+          <h2 id="linksHeading" class="sr-only">Link access</h2>
+          <p class="hint links-hint">Capability links work on their own, without signing in. These are different from named access and from public snapshots.</p>
           <div id="shareRows"></div>
-          <div id="shareFoot" class="popover-foot muted"></div>
+          <div class="popover-foot muted share-foot-bar">
+            <span id="shareFoot"></span>
+            <button id="toggleShareUrls" type="button" class="text-btn" aria-pressed="false">Show URLs</button>
+          </div>
         </section>
-        <section id="peopleSection" class="people-section" hidden aria-labelledby="peopleHeading">
-          <h2 id="peopleHeading">People with access</h2>
+        <section id="peopleSection" class="people-section" role="tabpanel" aria-labelledby="shareTabPeople" hidden>
+          <h2 id="peopleHeading" class="sr-only">People with access</h2>
           <p class="hint">Named access requires sign-in and is separate from capability links and public snapshots. Invited people can be added before they sign in.</p>
+          <div id="libraryLinkSlot"></div>
+          <h3>People with access</h3>
           <div id="peopleList"></div>
           <form id="peopleForm" hidden>
             <label for="peoplePick">Add a person</label>
@@ -121,21 +131,20 @@
           </form>
           <p id="peopleStatus" class="hint" role="status" aria-live="polite"></p>
           <p id="peopleError" class="hint danger" role="alert" hidden></p>
+          <section id="guestManagement" class="guest-section" hidden aria-labelledby="guestManagementHeading">
+            <h3 id="guestManagementHeading">Guest commenters</h3>
+            <p class="hint">Guest names and emails are unverified and private to the guest and owner.</p>
+            <div id="guestList"></div>
+            <button id="moreGuests" type="button" hidden>Load more participants</button>
+            <p id="guestManagementStatus" class="hint" role="status" aria-live="polite"></p>
+          </section>
         </section>
-        <section id="guestManagement" class="people-section" hidden aria-labelledby="guestManagementHeading">
-          <h2 id="guestManagementHeading">Guest participants</h2>
-          <p class="hint">Guest names and emails are unverified and private to the guest and artifact owner. Named access starts after the guest signs in and links this browser.</p>
-          <button id="refreshGuests" type="button">Refresh participants</button>
-          <div id="guestList"></div>
-          <button id="moreGuests" type="button" hidden>Load more participants</button>
-          <p id="guestManagementStatus" class="hint" role="status" aria-live="polite"></p>
-        </section>
-        <section id="publicationSection" class="publication-section" hidden aria-labelledby="publicationHeading">
-          <h2 id="publicationHeading">Public snapshot</h2>
-          <p class="hint">Standalone public copy of one version, no sign-in required. Every file in this version becomes public; history and private data stay excluded.</p>
+        <section id="publicationSection" class="publication-section" role="tabpanel" aria-labelledby="shareTabPublic" hidden>
+          <h2 id="publicationHeading" class="sr-only">Public snapshot</h2>
+          <p class="hint">Frozen standalone copy of one version on a separate web origin, no sign-in required. History and comments stay excluded.</p>
           <button id="publishPublic" class="primary" type="button">Publish this version</button>
           <p id="publicationStatus" class="hint" role="status" aria-live="polite"></p>
-          <h3>Published snapshots</h3>
+          <h3>Live snapshots</h3>
           <div id="publicationList"></div>
           <button id="publicationMore" type="button" hidden>Load more snapshots</button>
         </section>

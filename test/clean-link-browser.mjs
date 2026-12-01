@@ -43,16 +43,26 @@ test('clean read link renders full-viewport with zero chrome, rejects non-clean 
     const created = await res.json();
     const readToken = created.viewerUrl.split('#')[1];
 
-    // 1. Open edit link in Share menu -> create clean link -> copy value.
+    // 1. Open edit link in Share menu -> check clean link checkbox inside Read link -> read /c/ URL,
+    //    verify unchecking returns Copy to /v/ without revoking, and re-checking reuses the same /c/ token.
     await run('open', created.editUrl);
     await run('wait', '#shareBtn:not([hidden])');
     await run('click', '#shareBtn');
-    await run('wait', '#createCleanLink');
-    await run('click', '#createCleanLink');
-    await run('wait', '#cleanLink');
-    const cleanUrl = await evaluate('document.getElementById("cleanLink").value');
+    await run('wait', '#cleanModeCheckbox');
+    assert.equal(await evaluate('document.getElementById("readLink").value'), created.viewerUrl);
+    await run('click', '#cleanModeCheckbox');
+    await run('wait', '#disableCleanLink');
+    const cleanUrl = await evaluate('document.getElementById("readLink").value');
     assert.match(cleanUrl, new RegExp(`^${app.base}/c/${created.id}#[0-9a-f]{64}$`));
     const cleanToken = cleanUrl.split('#')[1];
+
+    // Unchecking switches Read link back to /v/ without revoking the active clean link.
+    await run('click', '#cleanModeCheckbox');
+    await run('wait', '.clean-note');
+    assert.equal(await evaluate('document.getElementById("readLink").value'), created.viewerUrl);
+    await run('click', '#cleanModeCheckbox');
+    await run('wait', '#disableCleanLink');
+    assert.equal(await evaluate('document.getElementById("readLink").value'), cleanUrl);
 
     // 2. Open /c/<id>#<cleanToken>: full-viewport iframe, zero chrome, Pikchr rendered, no window.artifact.
     await run('open', cleanUrl);
@@ -117,11 +127,13 @@ test('clean read link renders full-viewport with zero chrome, rejects non-clean 
     await run('open', created.editUrl);
     await run('wait', '#shareBtn:not([hidden])');
     await run('click', '#shareBtn');
+    await run('wait', '#cleanModeCheckbox');
+    await run('click', '#cleanModeCheckbox');
     await run('wait', '#disableCleanLink');
     await run('click', '#disableCleanLink');
     await run('wait', '#confirmDialog[open]');
     await run('click', '#confirmSubmit');
-    await run('wait', '#createCleanLink');
+    await run('wait', '--fn', '!document.getElementById("disableCleanLink") && !document.getElementById("cleanModeCheckbox").checked');
 
     await run('open', cleanUrl);
     await run('wait', '#msg.err');

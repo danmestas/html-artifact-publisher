@@ -283,7 +283,7 @@ test('clean shell and viewer scripts enforce chromeless isolation contracts', ()
   assert.ok(!cleanJs.includes('pagePins'), 'clean.js omits comment pin runtime');
 
   assert.match(viewerJs, /if \(info\.role === 'clean' && link\?\.token\)/, 'viewer.js redirects clean tokens to /c/');
-  assert.match(viewerJs, /createCleanLink/, 'viewer.js exposes opt-in clean link creation');
+  assert.match(viewerJs, /cleanModeCheckbox/, 'viewer.js exposes opt-in clean link checkbox inside Read link');
   assert.match(viewerJs, /disableCleanLink/, 'viewer.js exposes clean link disable control');
   assert.match(viewerJs, /info\?\.cleanToken/, 'viewer.js strips cleanToken from rendered copies');
 });

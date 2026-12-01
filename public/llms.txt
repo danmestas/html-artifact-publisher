@@ -221,6 +221,9 @@ bundle for scopes, filters, UTF-16 text highlight ranges and backfill progress.
 
 - Read link `…/v/<id>#<readToken>`: the shareable link. Post it after every publish and
   update. It can read and comment.
+- Clean read link `…/c/<id>#<cleanToken>` (optional, created with `--clean-link` or `clean-link`):
+  shows only the latest version with no application chrome, no version history, no comments,
+  and no `window.artifact` runtime. Rotatable and revocable via `POST`/`DELETE /api/artifacts/:id/clean-link`.
 - Comment link `…/v/<id>#<commentToken>`: read and comment, not edit.
 - Edit link `…/v/<id>#<writeToken>`: update and delete. Keep it private.
 - Clone URL `https://editor:<writeToken>@<host>/r/<id>`: for Fossil. Keep it private.

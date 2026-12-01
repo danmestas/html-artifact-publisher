@@ -28,6 +28,7 @@ Usage:
   node scripts/publish-html.mjs delete <edit-or-plain-url>
   node scripts/publish-html.mjs expire <artifact-url> <ttl|never>
   node scripts/publish-html.mjs new-comment-link <edit-url>   (the old comment link, and any watch using it, stops working)
+  node scripts/publish-html.mjs clean-link <edit-or-plain-url> [--revoke]
   node scripts/publish-html.mjs watch <edit-or-comment-url> [--since <hash>] [--interval 30s] [--once] [--cache <dir>]
 
 Publish options:
@@ -40,6 +41,7 @@ Publish options:
   --message <text>   Check-in comment (default: "Publish <name>" / "Update <name>")
   --notes <file>     Store <file> as NOTES.md next to index.html (publish and update);
                      update without --notes keeps the existing NOTES.md
+  --clean-link       Also mint an optional chromeless read link (/c/<id>#<cleanToken>)
   --delete-local     Delete the local HTML file after a successful upload
   --json             Print only machine-readable JSON (no friendly output)
   --copy             Copy the viewer URL to clipboard even with --json
@@ -89,6 +91,7 @@ not merely an edit link. The artifact must be on HTML_PUBLISHER_URL's origin.
 
 Links:
   https://<your-domain>/v/<id>#<readToken>    read link: share this
+  https://<your-domain>/c/<id>#<cleanToken>   clean read link (optional): latest version only, no chrome, history or comments
   https://<your-domain>/v/<id>#<commentToken> comment link: can read and comment, not edit
   https://<your-domain>/v/<id>#<writeToken>   edit link: keep this; it can update and delete
   https://editor:<writeToken>@<your-domain>/r/<id>   fossil clone URL
@@ -100,7 +103,7 @@ Links:
 // ---------------------------------------------------------------------------
 
 const args = process.argv.slice(2);
-const booleanFlags = new Set(['--delete-local', '--json', '--copy', '--no-clipboard', '--once', '--help', '-h']);
+const booleanFlags = new Set(['--clean-link', '--revoke', '--delete-local', '--json', '--copy', '--no-clipboard', '--once', '--help', '-h']);
 const flagsWithValues = new Set(['--icon', '--title', '--ttl', '--slug', '--message', '--notes', '--out', '--since', '--interval', '--cache', '--limit', '--cursor', '--artifact']);
 const parsedFlags = new Map();
 const positional = [];
@@ -143,7 +146,7 @@ if (hasFlag('--help') || hasFlag('-h')) {
   process.exit(0);
 }
 
-const COMMANDS = new Set(['publish', 'update', 'read', 'history', 'list', 'search', 'delete', 'expire', 'new-comment-link', 'watch']);
+const COMMANDS = new Set(['publish', 'update', 'read', 'history', 'list', 'search', 'delete', 'expire', 'new-comment-link', 'clean-link', 'watch']);
 const command = COMMANDS.has(positional[0]) ? positional.shift() : 'publish';
 
 const icon = flagValue('--icon');
@@ -184,8 +187,8 @@ function parseTtl(raw) {
 function parseLink(raw) {
   let url;
   try { url = new URL(raw); } catch { die(`not a URL: ${redact(raw)}`); }
-  const m = /^\/v\/([A-Za-z0-9_-]{1,64})$/.exec(url.pathname);
-  if (!m) die(`not an artifact link (expected /v/<id>#<token>): ${redact(raw)}`);
+  const m = /^\/[vc]\/([A-Za-z0-9_-]{1,64})$/.exec(url.pathname);
+  if (!m) die(`not an artifact link (expected /v/<id>#<token> or /c/<id>#<token>): ${redact(raw)}`);
   let parts;
   try { parts = parseFragment(url.hash); } catch (e) { die(e.message); }
   return { base: url.origin, id: m[1], ...parts, art: new Artifact(url.origin, m[1], parts.token) };
@@ -288,10 +291,12 @@ async function publish() {
     message: flagValue('--message') ?? `Publish ${sourceName}`,
     ttlSeconds: parseTtl(rawTtl ?? '7d'),
     slug: flagValue('--slug'),
+    cleanLink: hasFlag('--clean-link'),
   });
   output({
     id: result.id,
     viewerUrl: result.viewerUrl,
+    ...(result.cleanUrl ? { cleanUrl: result.cleanUrl } : {}),
     editUrl: result.editUrl,
     commentUrl: result.commentUrl,
     cloneUrl: result.cloneUrl,
@@ -351,7 +356,7 @@ async function update() {
     if (!link.token && (error.status === 403 || error.status === 404)) die('this account cannot edit this artifact; use its edit link');
     throw error;
   }
-  const { tip, role, readToken, commentToken } = current;
+  const { tip, role, readToken, commentToken, cleanToken } = current;
   if (role !== 'write') die(link.token ? `this is a ${role} link; updating needs the edit link`
     : 'this account cannot edit this artifact; use its edit link');
   let result;
@@ -368,7 +373,8 @@ async function update() {
   const viewerUrl = readToken ? `${link.base}/v/${link.id}#${readToken}` : `${link.base}/v/${link.id}`;
   const linkVerified = readToken ? await verifyLink(link.base, link.id, viewerUrl) : false;
   const commentUrl = commentToken ? `${link.base}/v/${link.id}#${commentToken}` : undefined;
-  output({ id: link.id, viewerUrl, commentUrl, checkin: result.tip, linkVerified, warnings: warnings.length, warningMessages: warnings }, viewerUrl);
+  const cleanUrl = cleanToken ? `${link.base}/c/${link.id}#${cleanToken}` : undefined;
+  output({ id: link.id, viewerUrl, ...(cleanUrl ? { cleanUrl } : {}), commentUrl, checkin: result.tip, linkVerified, warnings: warnings.length, warningMessages: warnings }, viewerUrl);
 }
 
 async function read() {
@@ -398,6 +404,7 @@ async function history() {
   const [rawUrl] = positional;
   if (!rawUrl) die('usage: history <url>');
   const { timeline } = await resolveLink(rawUrl).art.info();
+  if (!Array.isArray(timeline)) die('history is not available on a clean read link');
   if (jsonOnly) return console.log(JSON.stringify(timeline));
   for (const c of timeline) console.log(`${c.uuid.slice(0, 12)}  ${c.time}  ${c.user.padEnd(10)}  ${c.comment}`);
 }
@@ -487,6 +494,29 @@ async function newCommentLink() {
   else console.log(`New comment link: ${commentUrl}\n   The old comment link no longer works.`);
 }
 
+async function cleanLink() {
+  const [rawUrl] = positional;
+  if (!rawUrl) die('usage: clean-link <edit-or-plain-url> [--revoke]');
+  const link = resolveLink(rawUrl);
+  if (hasFlag('--revoke')) {
+    await link.art.revokeCleanLink();
+    if (jsonOnly) console.log(JSON.stringify({ ok: true }));
+    else console.log('Clean read link disabled. Existing clean read links no longer work.');
+    return;
+  }
+  const { cleanUrl } = await link.art.newCleanLink();
+  if (jsonOnly) {
+    console.log(JSON.stringify({ cleanUrl }));
+  } else {
+    console.log(`Clean read link: ${cleanUrl}\n   View-only latest version: no chrome, version history, or comments. Any previous clean link no longer works.`);
+  }
+  if (shouldCopy) {
+    const copied = copyToClipboard(cleanUrl);
+    if (jsonOnly) process.stderr.write(copied ? '# clipboard: copied\n' : '# clipboard: unavailable\n');
+    else console.log(copied ? '   Copied to clipboard' : '   Clipboard unavailable');
+  }
+}
+
 async function watch() {
   const [rawUrl] = positional;
   if (!rawUrl) die('usage: watch <edit-or-comment-url> [--since <hash>] [--interval 30s] [--once] [--cache <dir>]');
@@ -528,6 +558,7 @@ function output(result, viewerUrl) {
   } else {
     console.log(`${command === 'expire' ? 'Expiration updated' : 'Published'}: ${viewerUrl}`);
     console.log('   Post this link to the user: it opens the newest version.');
+    if (result.cleanUrl) console.log(`   Clean read link: ${result.cleanUrl}`);
     if (result.commentUrl) console.log(`   Comment link: ${result.commentUrl}`);
     if (result.editUrl) console.log(`   Edit link (keep private): ${result.editUrl}`);
     if (result.cloneUrl) console.log(`   Clone (keep private):     fossil clone ${result.cloneUrl}`);
@@ -541,7 +572,7 @@ function output(result, viewerUrl) {
   }
 }
 
-const run = { publish, update, read, history, list, search, delete: remove, expire, 'new-comment-link': newCommentLink, watch }[command];
+const run = { publish, update, read, history, list, search, delete: remove, expire, 'new-comment-link': newCommentLink, 'clean-link': cleanLink, watch }[command];
 try {
   await run();
 } catch (e) {

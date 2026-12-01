@@ -7,6 +7,7 @@
  *
  * Access: the owner's bearer token, or an artifact's read, comment or write
  * token, sent as `Authorization: Token <t>`. Links carry the token in the fragment:
+ *   /c/<id>#<cleanToken>     clean read link: latest version only, no chrome, history or comments
  *   /v/<id>#<readToken>      read link
  *   /v/<id>#<commentToken>   comment link: read, and comment
  *   /v/<id>#<writeToken>     edit link
@@ -20,6 +21,8 @@
  *   PUT    /api/artifacts/:id                New check-in; `parent` must be the tip (write)
  *   DELETE /api/artifacts/:id                Delete (write)
  *   POST   /api/artifacts/:id/comment-link   Replace the comment link; the old one stops working (write)
+ *   POST   /api/artifacts/:id/clean-link     Create or replace the clean read link (write)
+ *   DELETE /api/artifacts/:id/clean-link     Disable the clean read link (write)
  *   GET    /api/artifacts/:id/bundle?at=     Every file of a check-in (read)
  *   GET    /api/artifacts/:id/files/<path>   One file (read); a blob's pointer file, for blobs
  *   PUT    /api/artifacts/:id/blobs/:sha256  Upload a blob before committing its pointer (write)
@@ -55,7 +58,7 @@ import { b64decode, b64encode, clampTtl, genId, genToken, isoOrNull, sha256hex }
 import { ATTACHED_FILE, attachedFrom } from './attached';
 import { RESPONDER_STATUS_FILE, statusFrom, statusRequest } from './responder-status';
 import { ticketAuthor } from './ticket-author';
-import type { Caller, Role, DiscussionPerson } from './repo';
+import type { AccessRole, Caller, DiscussionPerson } from './repo';
 import { discussionQuery, correctionInput, viewInput, commentIdentityPrecondition, type DiscussionIdentity } from './discussion';
 import { TICKET_BODY, ticketChange } from './ticket-body';
 import { ticketKind, wake, wakeKind, type WakeKind } from './wake';
@@ -163,7 +166,7 @@ function wakeOnTicket(env: Env, ctx: ExecutionContext, id: string, ticket: strin
 }
 
 /** The author a ticket or attachment change records: from the credential, never the body. */
-function changeAuthor(role: Role | null, actor: Actor): string {
+function changeAuthor(role: AccessRole | null, actor: Actor): string {
   return ticketAuthor(role === 'comment' ? { kind: 'comment' }
     : actor.user ? { kind: 'account', name: actor.user.name }
     : actor.legacy ? { kind: 'owner' } : { kind: 'edit' });
@@ -232,6 +235,7 @@ function guestProfile(guest: { id: string; name: string; email: string; claimedA
 async function handleGuest(req: Request, env: Env, id: string, who: Caller, actor: Actor, canManage: boolean): Promise<Response> {
   const role = await repo(env, id).role(who);
   if (!role) return json({ error: 'not found', code: 'not_found' }, 404);
+  if (role === 'clean') return json({ error: 'this link is view-only', code: 'forbidden' }, 403);
   const stub = repo(env, id), tokenIn = guestToken(req);
   // No token is no identity: an empty token must never hash into one.
   const hash = tokenIn ? await sha256hex(tokenIn) : '';
@@ -263,7 +267,9 @@ async function handleGuestClaim(req: Request, env: Env, id: string, who: Caller,
   if (req.method !== 'POST') return json({ error: 'Method Not Allowed' }, 405);
   const b = await readBody(req, 1024);
   if (!b || Object.keys(b).length) return json({ error: 'Body must be an empty JSON object: the guest cookie and the signed-in account are the proof' }, 400);
-  if (!(await repo(env, id).role(who))) return json({ error: 'not found', code: 'not_found' }, 404);
+  const role = await repo(env, id).role(who);
+  if (!role) return json({ error: 'not found', code: 'not_found' }, 404);
+  if (role === 'clean') return json({ error: 'this link is view-only', code: 'forbidden' }, 403);
   // An explicit Token header authorizes the artifact; the account identity must
   // independently come from the session cookie, so a Token header cannot be
   // mistaken for a verified sign-in (and an explicit Bearer cannot bypass it).
@@ -534,6 +540,7 @@ interface CreateBody {
   message?: string;
   user?: string;
   files?: Record<string, string>;
+  cleanLink?: boolean;
 }
 
 async function handleCreate(req: Request, env: Env): Promise<Response> {
@@ -558,6 +565,7 @@ async function handleCreate(req: Request, env: Env): Promise<Response> {
   const id = genId();
   const readToken = genToken();
   const writeToken = genToken();
+  const cleanToken = b.cleanLink === true ? genToken() : '';
 
   if (!(await registry(env).add({ id, slug: b.slug ?? null, title, createdAt: now, updatedAt: now, expiresAt, tip: '', ownerId: actor.user?.id ?? 'instance-owner', icon: b.icon ?? 'document' }))) {
     return json({ error: 'Slug already in use' }, 409);
@@ -566,7 +574,7 @@ async function handleCreate(req: Request, env: Env): Promise<Response> {
   // the validated references before its first persisted snapshot is indexed.
   const referenced = await registry(env).refBlobs(id, shas);
   const r = await repo(env, id).create({
-    id, title, expiresAt, readToken, writeToken,
+    id, title, expiresAt, readToken, writeToken, ...(cleanToken ? { cleanToken } : {}),
     user: String(b.user ?? 'owner').slice(0, 64), message: String(b.message ?? 'Publish').slice(0, 1000), files: b.files,
   });
   if (!r.ok || !r.result) {
@@ -578,11 +586,13 @@ async function handleCreate(req: Request, env: Env): Promise<Response> {
   await registry(env).audit(actor.user?.id ?? 'instance-owner', 'publish', id, title);
 
   const origin = new URL(req.url).origin;
-  const page = `${origin}/v/${b.slug ?? id}`;
+  const key = b.slug ?? id;
+  const page = `${origin}/v/${key}`;
   return json({
     id,
     tip: r.result.tip,
     viewerUrl: actor.explicit ? `${page}#${readToken}` : page,
+    ...(cleanToken ? { cleanUrl: `${origin}/c/${key}#${cleanToken}` } : {}),
     ...(actor.explicit ? {
       editUrl: `${page}#${writeToken}`,
       commentUrl: `${page}#${await repo(env, id).commentToken({ owner: true, token: '' })}`,
@@ -628,13 +638,27 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
   if (rest === '') {
     if (method === 'GET') {
       if (url.searchParams.has('tip')) return reply(await stub.op(who, { op: 'tip' }));
+      const role = await stub.role(who);
+      if (!role) return json({ error: 'not found', code: 'not_found' }, 404);
+      if (role === 'clean') {
+        const [meta, tipReply] = await Promise.all([
+          stub.info(),
+          stub.op(who, { op: 'tip' }) as Promise<FossilReply<{ tip: string }>>,
+        ]);
+        if (!meta) return json({ error: 'not found', code: 'not_found' }, 404);
+        if (!tipReply.ok || !tipReply.result) return reply(tipReply);
+        return json({
+          id, title: meta.title, icon: entry?.icon ?? 'document', role: 'clean',
+          tip: tipReply.result.tip, canComment: false, canModerate: false, guestDiscussion: false,
+        });
+      }
       const r = (await stub.op(who, { op: 'info' })) as FossilReply<Record<string, unknown>>;
       if (!r.ok) return reply(r);
-      const [meta, role, readToken, commentToken, flag] = await Promise.all([
-        stub.info(), stub.role(who),
+      const [meta, readToken, commentToken, cleanToken, flag] = await Promise.all([
+        stub.info(),
         // Only a Registry-authorized manager may retrieve the reusable read
         // link through account access. Named editors/readers keep their grants.
-        stub.readToken(canManage ? { owner: true, token: '' } : who), stub.commentToken(who),
+        stub.readToken(canManage ? { owner: true, token: '' } : who), stub.commentToken(who), stub.cleanToken(who),
         stub.op(who, { op: 'uvGet', name: ATTACHED_FILE }) as Promise<FossilReply<{ data: string | null }>>,
       ]);
       return json({
@@ -645,7 +669,7 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
         canModerate: role === 'comment' || role === 'write',
         guestDiscussion: true,
         attached: attachedFrom(flag.ok ? flag.result?.data : null),
-        ...(readToken ? { readToken } : {}), ...(commentToken ? { commentToken } : {}),
+        ...(readToken ? { readToken } : {}), ...(commentToken ? { commentToken } : {}), ...(cleanToken ? { cleanToken } : {}),
       });
     }
     if (method === 'PUT') {
@@ -696,6 +720,21 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
     return json({ commentToken: token, commentUrl: `${url.origin}/v/${entry?.slug ?? id}#${token}` });
   }
 
+  if (rest === '/clean-link' && method === 'POST') {
+    if ((await stub.role(who)) === null) return json({ error: 'not found', code: 'not_found' }, 404);
+    const token = await stub.rotateCleanToken(who);
+    if (!token) return json({ error: 'the edit link is required to manage the clean read link' }, 403);
+    await registry(env).audit(actor.user?.id ?? 'instance-owner', 'rotate-clean-link', id, entry?.title);
+    return json({ cleanToken: token, cleanUrl: `${url.origin}/c/${entry?.slug ?? id}#${token}` });
+  }
+
+  if (rest === '/clean-link' && method === 'DELETE') {
+    if ((await stub.role(who)) === null) return json({ error: 'not found', code: 'not_found' }, 404);
+    if (!(await stub.revokeCleanToken(who))) return json({ error: 'the edit link is required to manage the clean read link' }, 403);
+    await registry(env).audit(actor.user?.id ?? 'instance-owner', 'revoke-clean-link', id, entry?.title);
+    return json({ ok: true });
+  }
+
   if (rest === '/bundle' && method === 'GET') {
     const r = (await stub.op(who, { op: 'bundle', at })) as FossilReply<{ files: Record<string, string> }>;
     if (!r.ok || !r.result) return reply(r);
@@ -737,6 +776,9 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
   if (guestAdmin) return guestAdmin;
 
   if (rest === '/tickets' && method === 'GET') {
+    const role = await stub.role(who);
+    if (!role) return json({ error: 'not found', code: 'not_found' }, 404);
+    if (role === 'clean') return json({ error: 'this link is view-only', code: 'forbidden' }, 403);
     // One engine call however many tickets there are: a comment link can add
     // tickets, and none can be deleted.
     const query = discussionQuery(url.searchParams);
@@ -760,7 +802,9 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
   }
   const view = /^\/tickets\/([a-f0-9]{40})\/view$/.exec(rest);
   if (view && method === 'PUT') {
-    if (!(await stub.role(who))) return json({ error: 'not found', code: 'not_found' }, 404);
+    const role = await stub.role(who);
+    if (!role) return json({ error: 'not found', code: 'not_found' }, 404);
+    if (role === 'clean') return json({ error: 'this link is view-only', code: 'forbidden' }, 403);
     const expectedIdentity = commentIdentityPrecondition(req.headers.get('X-Comment-Identity'));
     if (expectedIdentity === null) return json({ error: 'Invalid comment identity precondition' }, 400);
     const input = viewInput(await readBody(req, 4096));
@@ -771,7 +815,9 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
   }
   const correction = /^\/tickets\/([a-f0-9]{40})\/messages\/([a-f0-9]{40}(?:[a-f0-9]{24})?)$/.exec(rest);
   if (correction && method === 'PATCH') {
-    if (!(await stub.role(who))) return json({ error: 'not found', code: 'not_found' }, 404);
+    const role = await stub.role(who);
+    if (!role) return json({ error: 'not found', code: 'not_found' }, 404);
+    if (role === 'clean') return json({ error: 'this link is view-only', code: 'forbidden' }, 403);
     const expectedIdentity = commentIdentityPrecondition(req.headers.get('X-Comment-Identity'));
     if (expectedIdentity === null) return json({ error: 'Invalid comment identity precondition' }, 400);
     const input = correctionInput(await readBody(req, 65536));
@@ -793,6 +839,7 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
     const change = b && ticketChange(b);
     if (!change) return json({ error: TICKET_BODY }, 400);
     const role = await stub.role(who);
+    if (role === 'clean') return json({ error: 'this link is view-only', code: 'forbidden' }, 403);
     // Read credentials discuss as an identified guest or verified account.
     // Selecting account authorship never replaces the artifact capability;
     // the Repo derives authority and ordinary discussion wakes nobody.
@@ -902,26 +949,28 @@ async function errorReply(message: string): Promise<Response> {
  * fresh CSP nonce. The page renders in a sandboxed blob: iframe that inherits
  * this CSP: only nonce-stamped scripts and styles run, nothing connects out.
  */
-async function handleViewer(req: Request, env: Env): Promise<Response> {
+async function handleViewer(req: Request, env: Env, assetPath = '/viewer', prefix = '/v/'): Promise<Response> {
   const url = new URL(req.url);
+  const clean = prefix === '/c/';
   // Only the title and bounded, trusted topic artwork are public. Never read a
   // bundle, credentials, guest information, or user-supplied preview URLs here.
   const reg = registry(env);
-  const id = await reg.resolve(url.pathname.slice(3));
+  const key = url.pathname.slice(prefix.length);
+  const id = await reg.resolve(key);
   const entry = id ? await reg.get(id) : null;
   // Repo owns expiration; a stale Registry projection must not expose metadata.
   const meta = entry ? await repo(env, entry.id).info() : null;
   const title = meta?.title || 'Artifact';
   const icon = resolveIcon(meta ? entry?.icon : 'document', meta?.title);
   const origin = env.APP_ORIGIN || url.origin;
-  const canonical = new URL(`/v/${meta && entry ? entry.slug ?? entry.id : url.pathname.slice(3)}`, origin).href;
+  const canonical = new URL(`${prefix}${meta && entry ? entry.slug ?? entry.id : key}`, origin).href;
   const image = new URL(`/share-icons/${icon}.png`, origin).href;
   const escape = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
   const metadata = [
     ['property', 'og:type', 'website'],
-    ['property', 'og:site_name', 'Artifacts'],
+    ...(!clean ? [['property', 'og:site_name', 'Artifacts']] : []),
     ['property', 'og:title', title],
-    ['property', 'og:description', 'An artifact shared with you.'],
+    ['property', 'og:description', clean ? 'A shared page.' : 'An artifact shared with you.'],
     ['property', 'og:url', canonical],
     ['property', 'og:image', image],
     ['property', 'og:image:type', 'image/png'],
@@ -930,14 +979,14 @@ async function handleViewer(req: Request, env: Env): Promise<Response> {
     ['property', 'og:image:alt', `${icon} topic icon`],
     ['name', 'twitter:card', 'summary_large_image'],
     ['name', 'twitter:title', title],
-    ['name', 'twitter:description', 'An artifact shared with you.'],
+    ['name', 'twitter:description', clean ? 'A shared page.' : 'An artifact shared with you.'],
     ['name', 'twitter:image', image],
     ['name', 'twitter:image:alt', `${icon} topic icon`],
   ].map(([attribute, name, value]) => `<meta ${attribute}="${name}" content="${escape(value!)}">`).join('\n');
   const favicon = 'data:image/svg+xml,' + encodeURIComponent(iconSvg(icon, true));
   // Pages may load blobs (images, media, fonts) through signed links, and nothing else.
   const blobs = `${url.origin}/b/`;
-  const shell = await env.ASSETS.fetch(new URL('/viewer', req.url));
+  const shell = await env.ASSETS.fetch(new URL(assetPath, req.url));
   if (!shell.ok) return shell;
   const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
   const page = new HTMLRewriter()
@@ -964,6 +1013,7 @@ async function handleViewer(req: Request, env: Env): Promise<Response> {
         'frame-src blob:',
         "object-src 'none'",
         "base-uri 'none'",
+        ...(clean ? ["frame-ancestors 'none'"] : []),
       ].join('; '),
       ...secHeaders(),
     },
@@ -1042,6 +1092,7 @@ export default {
     }
 
     if ((method === 'GET' || method === 'HEAD') && /^\/v\/[A-Za-z0-9_-]{1,64}$/.test(path)) return handleViewer(req, env);
+    if ((method === 'GET' || method === 'HEAD') && /^\/c\/[A-Za-z0-9_-]{1,64}$/.test(path)) return handleViewer(req, env, '/clean', '/c/');
 
     return env.ASSETS.fetch(req);
   },

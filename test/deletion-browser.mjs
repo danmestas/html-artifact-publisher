@@ -66,11 +66,16 @@ try {
   })()`);
   await browser('click', '#titleBtn');
   await browser('click', '#deleteBtn');
+  await browser('wait', '#confirmDialog[open]');
+  await browser('click', '#confirmCancel');
   assert.equal(await evaluate('window.__deleteRequests'), 0, 'cancelling sends no deletion request');
   assert.equal(await evaluate('location.pathname'), '/v/' + artifact.id, 'cancelling stays in the viewer');
-  await evaluate('window.confirm = () => true; window.__failDelete = true; true');
+  await evaluate('window.__failDelete = true; true');
   await browser('click', '#titleBtn');
   await browser('click', '#deleteBtn');
+  await browser('wait', '#confirmDialog[open]');
+  await browser('fill', '#confirmTyped', 'DELETE');
+  await browser('click', '#confirmSubmit');
   await browser('wait', '#toast:not([hidden])');
   assert.equal(await evaluate('document.getElementById("toastText").textContent'), 'Could not delete: Temporary deletion failure');
   assert.equal(await evaluate('location.pathname'), '/v/' + artifact.id, 'failed deletion does not redirect');
@@ -80,6 +85,9 @@ try {
   const historyLength = await evaluate('history.length');
   await browser('click', '#titleBtn');
   await browser('click', '#deleteBtn');
+  await browser('wait', '#confirmDialog[open]');
+  await browser('fill', '#confirmTyped', 'DELETE');
+  await browser('click', '#confirmSubmit');
   await browser('wait', '--fn', 'location.pathname === "/"');
   assert.equal(await evaluate('history.length'), historyLength, 'library navigation replaces the deleted viewer history entry');
   await browser('wait', '#app:not([hidden])');

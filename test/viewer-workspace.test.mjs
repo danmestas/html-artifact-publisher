@@ -252,6 +252,32 @@ test('selection commenting preserves active selection, posting disarms placement
   assert.match(library, /err\.status === 503 \|\| err\.status === 400/);
 });
 
+test('viewer separates Export from Share, standardizes dialog confirmations, and library keeps pager/sort/sharing ergonomic', () => {
+  const viewerHtml = readFileSync(new URL('../public/viewer.html', import.meta.url), 'utf8');
+  const viewerJs = readFileSync(new URL('../public/viewer.js', import.meta.url), 'utf8');
+  const viewerCss = readFileSync(new URL('../public/viewer.css', import.meta.url), 'utf8');
+  const libraryJs = readFileSync(new URL('../public/library.js', import.meta.url), 'utf8');
+
+  // Export has its own toolbar popover; Share leads with Link access and uses consistent Unpublish copy.
+  assert.match(viewerHtml, /id="exportBtn"[^>]*aria-controls="exportMenu"/);
+  assert.doesNotMatch(viewerHtml, /id="exportTab"/);
+  assert.ok(viewerHtml.indexOf('id="linksSection"') < viewerHtml.indexOf('id="peopleSection"'));
+  assert.match(viewerHtml, /id="downloadFilesBtn"[^>]*>Download ZIP<\/button>/);
+  assert.match(viewerHtml, /id="confirmDialog"/);
+  assert.match(viewerJs, /textContent: 'Unpublish'/);
+  assert.match(viewerJs, /Public snapshot unpublished\./);
+  assert.match(viewerJs, /typed: 'DELETE'/);
+  assert.match(viewerJs, /Files added in newer versions are kept alongside the restored files\./);
+  assert.match(viewerJs, /button\.textContent = 'Archived'/);
+  assert.match(viewerCss, /button:disabled \{ cursor: not-allowed;/);
+
+  // Library keeps numbered controls on both pagers, keeps Sort in the toolbar, keeps Sharing open, and validates/sets TTL on upload.
+  assert.doesNotMatch(libraryJs, /if \(position === 'top'\) nav\.append\(rangeLine/);
+  assert.match(libraryJs, /\$\('sort-slot'\)\.append\(\$\('sort-field'\)\);/);
+  assert.match(libraryJs, /id: 'upload-ttl'/);
+  assert.match(libraryJs, /Click the ☆ button on any artifact to star it\./);
+});
+
 test('named access is cookie management; a capability link neither grants nor manages it', async () => {
   await withWorker({}, async ({ base, send, signIn, owner, account }) => {
     const creator = await signIn('owner@example.com');

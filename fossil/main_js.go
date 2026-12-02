@@ -215,6 +215,15 @@ func handle(req request, body []byte) (any, error) {
 		}
 		return map[string]any{"data": base64.StdEncoding.EncodeToString(reply)}, nil
 
+	case "setEditorToken":
+		if strings.TrimSpace(req.WriteToken) == "" {
+			return nil, fail("bad_request", "a write token is required")
+		}
+		if err := r.SetPassword(editorLogin, req.WriteToken); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+
 	case "verify":
 		return map[string]any{"ok": true}, r.Verify()
 	}

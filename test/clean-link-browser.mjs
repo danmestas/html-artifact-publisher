@@ -104,6 +104,36 @@ test('clean read link renders full-viewport with zero chrome, rejects non-clean 
     assert.equal(inside.hasRuntime, false, 'window.artifact is absent in clean link');
     assert.equal(inside.hasPins, false, 'comment pin runtime is absent in clean link');
 
+    // 2b. Cmd+P on /c/ (even when focused inside the iframe) prints via hidden #printFrame with no token leak.
+    await evaluate(`(()=>{
+      window.__cleanPrint = { printed: false, text: '', hasToken: true, hasSvg: false, sandbox: '' };
+      new MutationObserver(muts => {
+        for (const m of muts) for (const node of m.addedNodes) {
+          if (node.id === 'printFrame') {
+            window.__cleanPrint.sandbox = node.getAttribute('sandbox') || '';
+            node.addEventListener('load', () => {
+              const doc = node.contentDocument;
+              const html = doc?.documentElement?.outerHTML || '';
+              window.__cleanPrint.text = doc?.body?.innerText || '';
+              window.__cleanPrint.hasToken = html.includes(${JSON.stringify(cleanToken)});
+              window.__cleanPrint.hasSvg = !!doc?.querySelector('svg.pikchr');
+              node.contentWindow.print = () => { window.__cleanPrint.printed = true; };
+            }, { capture: true, once: true });
+          }
+        }
+      }).observe(document.body, { childList: true });
+      return true;
+    })()`);
+    await run('click', '#frame');
+    await run('press', 'Meta+p');
+    await run('wait', '--fn', 'window.__cleanPrint.printed');
+    const cleanPrint = await evaluate('window.__cleanPrint');
+    assert.equal(cleanPrint.printed, true, 'Cmd+P prints from /c/ when focused inside the iframe');
+    assert.equal(cleanPrint.sandbox, 'allow-modals allow-same-origin');
+    assert.equal(cleanPrint.hasToken, false, 'clean token never enters printed copy');
+    assert.equal(cleanPrint.hasSvg, true, 'Pikchr SVG is included in printed copy');
+    assert.match(cleanPrint.text, /Live Chromeless Page/);
+
     // 3. Pasting clean token onto /v/<id>#<cleanToken> redirects to /c/<id>#<cleanToken> with no chrome.
     await run('open', `${app.base}/v/${created.id}#${cleanToken}`);
     await run('wait', '#frame[style*="display: block"]');
@@ -138,6 +168,152 @@ test('clean read link renders full-viewport with zero chrome, rejects non-clean 
     await run('open', cleanUrl);
     await run('wait', '#msg.err');
     assert.equal(await evaluate('document.getElementById("msg").textContent'), 'This page is unavailable.');
+  } finally {
+    try { await run('close'); } catch { /* preserve original failure */ }
+    app?.stop();
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test('signed-in owner can generate every link type in both logged-in and view-only modes with clean checkbox layout', { timeout: 120000 }, async t => {
+  if (process.env.RENDERED_COPY_BROWSER_QA !== '1') return t.skip('RENDERED_COPY_BROWSER_QA=1 enables browser QA');
+  const state = mkdtempSync(join(tmpdir(), 'owner-links-browser-'));
+  const session = 'owner-links-browser-' + process.pid;
+  const chrome = process.env.AGENT_BROWSER_EXECUTABLE_PATH || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : '/usr/bin/google-chrome');
+  const run = async (...args) => {
+    try {
+      return (await exec('agent-browser', ['--session', session, '--executable-path', chrome, ...args], {
+        timeout: 30000, env: { ...process.env, AGENT_BROWSER_IDLE_TIMEOUT_MS: '120000' },
+      })).stdout;
+    } catch (err) {
+      throw new Error(`Browser command failed (${args[0]}): ${err.stderr || err.message}`);
+    }
+  };
+  const evaluate = async code => {
+    const response = JSON.parse(await run('--json', 'eval', code));
+    assert.equal(response.success, true, String(response.error ?? 'eval failed'));
+    return response.data.result;
+  };
+  let app;
+  try {
+    const { freePort } = await import('./helpers/worker.mjs');
+    const port = await freePort();
+    app = await startWorker(state, {
+      OWNER_EMAIL: 'owner@example.com',
+      APP_ORIGIN: `http://127.0.0.1:${port}`,
+      TEST_MAIL_TRANSPORT: 'loopback',
+    }, { port });
+    const createdRes = await fetch(`${app.base}/api/artifacts`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${app.owner}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Owner Links Fixture',
+        ttlSeconds: null,
+        files: { 'index.html': Buffer.from('<!doctype html><html><body><h1>Owner Links</h1></body></html>').toString('base64') },
+      }),
+    });
+    assert.equal(createdRes.status, 201);
+    const created = await createdRes.json();
+
+    const signIn = async email => {
+      const req = await fetch(`${app.base}/api/auth/request`, { method: 'POST', headers: { Origin: app.base, 'Content-Type': 'application/json' }, body: JSON.stringify({ email }) });
+      const login = await req.json();
+      const ver = await fetch(`${app.base}/api/auth/verify`, { method: 'POST', headers: { Origin: app.base, 'Content-Type': 'application/json' }, body: JSON.stringify({ token: new URL(login.loginUrl).hash.slice(7) }) });
+      assert.equal(ver.status, 200);
+      return ver.headers.getSetCookie()[0].split(';')[0];
+    };
+    const setCookie = async cookie => {
+      const idx = cookie.indexOf('=');
+      await run('cookies', 'set', cookie.slice(0, idx), cookie.slice(idx + 1), '--url', app.base, '--httpOnly', '--sameSite', 'Lax');
+    };
+
+    const ownerCookie = await signIn('owner@example.com');
+    const inv = await fetch(`${app.base}/api/invitations`, {
+      method: 'POST',
+      headers: { Origin: app.base, Cookie: ownerCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'outsider@example.com' }),
+    });
+    assert.equal(inv.status, 200);
+    const invJson = await inv.json();
+    const outVer = await fetch(`${app.base}/api/auth/verify`, { method: 'POST', headers: { Origin: app.base, 'Content-Type': 'application/json' }, body: JSON.stringify({ token: new URL(invJson.loginUrl).hash.slice(7) }) });
+    const outsiderCookie = outVer.headers.getSetCookie()[0].split(';')[0];
+
+    // 1. Signed-in owner in full logged-in mode (/v/<id>).
+    await setCookie(ownerCookie);
+    await run('open', `${app.base}/v/${created.id}`);
+    await run('wait', '#shareBtn:not([hidden])');
+    await run('click', '#shareBtn');
+    await run('wait', '#cleanModeCheckbox');
+    const layout = await evaluate(`(() => {
+      const label = document.querySelector('.clean-check');
+      const box = document.getElementById('cleanModeCheckbox');
+      const lr = label.getBoundingClientRect();
+      const br = box.getBoundingClientRect();
+      return {
+        dir: getComputedStyle(label).flexDirection,
+        boxW: Math.round(br.width),
+        boxH: Math.round(br.height),
+        labelH: Math.round(lr.height),
+        tabsVisible: !document.getElementById('shareTabs').hidden,
+        hasEditInputBefore: !!document.getElementById('editLink'),
+        hasCloneInputBefore: !!document.getElementById('cloneCmd'),
+      };
+    })()`);
+    assert.equal(layout.dir, 'row', 'clean checkbox label lays out horizontally');
+    assert.ok(layout.boxW <= 20 && layout.boxH <= 20, `clean checkbox stays compact (${layout.boxW}x${layout.boxH})`);
+    assert.ok(layout.labelH <= 40, `clean checkbox label stays single-line (${layout.labelH}px)`);
+    assert.equal(layout.tabsVisible, true);
+    assert.equal(layout.hasEditInputBefore, false, 'edit link is not passively disclosed before generation');
+    assert.equal(layout.hasCloneInputBefore, false, 'clone command is not passively disclosed before generation');
+
+    await run('click', 'details.more-links summary');
+    await run('wait', '#generateEditLink');
+    await run('click', '#generateEditLink');
+    await run('wait', '#confirmDialog[open]');
+    await run('click', '#confirmSubmit');
+    await run('wait', '#editLink');
+    const editUrl1 = await evaluate('document.getElementById("editLink").value');
+    const clone1 = await evaluate('document.getElementById("cloneCmd").value');
+    assert.match(editUrl1, new RegExp(`^${app.base}/v/${created.id}#[0-9a-f]{64}$`));
+    assert.ok(clone1.includes('editor:'), 'editor Fossil clone command is shown after edit link generation');
+
+    // 2. Signed-in owner opening their own doc via view-only read link (/v/<id>#<readToken>).
+    await run('open', created.viewerUrl);
+    await run('wait', '#shareBtn:not([hidden])');
+    await run('click', '#shareBtn');
+    await run('wait', '#shareTabs:not([hidden])');
+    await run('wait', '#cleanModeCheckbox');
+    await run('click', '#cleanModeCheckbox');
+    await run('wait', '#disableCleanLink');
+    const viewOnlyCleanUrl = await evaluate('document.getElementById("readLink").value');
+    assert.match(viewOnlyCleanUrl, new RegExp(`^${app.base}/c/${created.id}#[0-9a-f]{64}$`), 'owner on read link can enable clean read link');
+    await run('click', 'details.more-links summary');
+    await run('wait', '#commentLink');
+    await run('wait', '#generateEditLink');
+    await run('click', '#generateEditLink');
+    await run('wait', '#confirmDialog[open]');
+    await run('click', '#confirmSubmit');
+    await run('wait', '#editLink');
+    const editUrl2 = await evaluate('document.getElementById("editLink").value');
+    assert.match(editUrl2, new RegExp(`^${app.base}/v/${created.id}#[0-9a-f]{64}$`), 'owner on read link can generate edit link');
+    assert.notEqual(editUrl2, editUrl1, 'generating a new edit link replaces the previous one');
+
+    // 3. Signed-in non-owner outsider on the read link sees no tabs, clean toggle, comment link, or edit link.
+    await setCookie(outsiderCookie);
+    await run('open', 'about:blank');
+    await run('open', created.viewerUrl);
+    await run('wait', '#shareBtn:not([hidden])');
+    await run('click', '#shareBtn');
+    await run('wait', '#shareRows .share-row');
+    await new Promise(r => setTimeout(r, 400));
+    const outsiderState = await evaluate(`({
+      tabsHidden: document.getElementById('shareTabs').hidden,
+      hasClean: !!document.getElementById('cleanModeCheckbox'),
+      hasComment: !!document.getElementById('commentLink'),
+      hasGenEdit: !!document.getElementById('generateEditLink'),
+      hasEdit: !!document.getElementById('editLink'),
+    })`);
+    assert.deepEqual(outsiderState, { tabsHidden: true, hasClean: false, hasComment: false, hasGenEdit: false, hasEdit: false });
   } finally {
     try { await run('close'); } catch { /* preserve original failure */ }
     app?.stop();

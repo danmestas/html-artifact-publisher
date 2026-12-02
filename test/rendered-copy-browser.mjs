@@ -123,20 +123,44 @@ test('Save HTML creates an inert portable rendered document that prints fully of
     }
     if (keyboardFile) console.log('Keyboard save retained updated rendered state; existing filename replaced:', priorKeyboard.has(keyboardFile));
     assert.ok(keyboardFile, 'Cmd+S while focused inside the opaque artifact saves its rendered HTML: ' + await evaluate('document.getElementById("toastText").textContent'));
-    // Stub only the external OS print dialog/window API. The real app prepares
-    // the copy; Chrome then prints that exact HTML through its native PDF engine.
+    // Intercept only the print dialog call on the hidden #printFrame (zero popups).
+    // The real app prepares and loads the copy into #printFrame; Chrome then prints
+    // that exact HTML through its native PDF engine.
     await evaluate(`(()=>{
-      window.__originalOpen=window.open;window.__printResult={url:'about:blank',printed:false,closed:false};
-      window.open=()=>({opener:window,location:{replace:url=>{window.__printResult.url=url},get protocol(){return new URL(window.__printResult.url).protocol}},document:{readyState:'complete'},get closed(){return window.__printResult.closed},close(){window.__printResult.closed=true},focus(){},print(){window.__printResult.printed=true}});
+      window.__popupOpened=false;
+      window.__originalOpen=window.open;
+      window.open=(...a)=>{window.__popupOpened=true;return window.__originalOpen.apply(window,a);};
+      window.__printResult={url:'',sandbox:'',printed:false,hasScripts:true,hasFirst:false,hasLast:false};
+      window.__printObserver=new MutationObserver(muts=>{
+        for(const m of muts)for(const node of m.addedNodes){
+          if(node.id==='printFrame'){
+            window.__printResult.sandbox=node.getAttribute('sandbox')||'';
+            node.addEventListener('load',()=>{
+              window.__printResult.url=node.src;
+              const doc=node.contentDocument;
+              window.__printResult.hasScripts=!!doc?.querySelector('script');
+              const text=doc?.body?.innerText||'';
+              window.__printResult.hasFirst=text.includes('COPYFIRSTMARKER');
+              window.__printResult.hasLast=text.includes('COPYLASTMARKER');
+              node.contentWindow.print=()=>{window.__printResult.printed=true;};
+            },{capture:true,once:true});
+          }
+        }
+      });
+      window.__printObserver.observe(document.body,{childList:true});
       return true;
     })()`);
     if (await evaluate('document.getElementById("exportMenu").hidden')) await run('click', '#exportBtn');
     await run('click', '#printCopyBtn');
-    await run('wait', '--fn', 'window.__printResult.printed || window.__printResult.closed');
-    assert.equal(await evaluate('window.__printResult.printed'), true, 'Print invokes the browser only after preparing its standalone document');
+    await run('wait', '--fn', 'window.__printResult.printed');
+    assert.equal(await evaluate('window.__popupOpened'), false, 'Print uses a hidden iframe, never window.open');
+    assert.equal(await evaluate('window.__printResult.printed'), true, 'Print invokes contentWindow.print() after loading the sanitized document');
+    assert.equal(await evaluate('window.__printResult.sandbox'), 'allow-modals allow-same-origin', 'print iframe omits allow-scripts');
+    assert.equal(await evaluate('window.__printResult.hasScripts'), false, 'print iframe document has no scripts');
+    assert.equal(await evaluate('window.__printResult.hasFirst && window.__printResult.hasLast'), true, 'print iframe contains first and last content');
     const printUrl = await evaluate('window.__printResult.url');
     assert.ok(printUrl.startsWith('blob:'));
-    await evaluate('window.open=window.__originalOpen; true');
+    await evaluate('window.__printObserver.disconnect(); window.open=window.__originalOpen; true');
     await run('tab', 'new', printUrl);
     assert.equal(await evaluate('document.querySelectorAll("iframe,script").length'), 0);
     assert.equal(await evaluate('typeof window.artifact'), 'undefined');

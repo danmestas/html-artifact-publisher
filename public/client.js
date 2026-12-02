@@ -168,6 +168,9 @@ export class Artifact {
   /** Disable the optional chromeless read link; existing clean links stop working at once. */
   revokeCleanLink() { return call(`${this.base}/clean-link`, { method: 'DELETE', auth: this.auth }); }
 
+  /** Generate a new edit link and editor Fossil credentials; the previous edit link stops working. */
+  newEditLink() { return call(`${this.base}/edit-link`, { method: 'POST', auth: this.auth }); }
+
   /** Bounded discussion query; returns {tickets,limit,truncated,nextCursor,viewer}. Cursor is query/identity-bound. */
   tickets(options = {}) {
     const query = new URLSearchParams();

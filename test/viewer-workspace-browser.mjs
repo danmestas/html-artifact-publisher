@@ -163,6 +163,7 @@ export async function viewerWorkspaceQA({ base, output, api, account, artifact, 
     const person = grantCandidate.user;
     await run('click', '#shareBtn');
     await wait('#shareMenu:not([hidden])');
+    await run('click', '#shareTabPeople');
     await run('wait', '--fn', `[...document.getElementById('peoplePick').options].some(o => o.value === ${JSON.stringify(person.id)})`);
     await run('select', '#peoplePick', person.id);
     await run('select', '#peoplePermission', 'read');

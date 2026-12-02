@@ -735,6 +735,22 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
     return json({ ok: true });
   }
 
+  if (rest === '/edit-link' && method === 'POST') {
+    if ((await stub.role(who)) === null) return json({ error: 'not found', code: 'not_found' }, 404);
+    // Named editors can edit content, never manage or mint capability links.
+    const allowed = actor.user ? canManage : (await stub.role(who)) === 'write';
+    if (!allowed) return json({ error: 'only the artifact owner or edit-link holder can generate a new edit link' }, 403);
+    const token = await stub.rotateEditToken(canManage ? { owner: true, token: '' } : who);
+    if (!token) return json({ error: 'the edit link is required to replace the edit link' }, 403);
+    await registry(env).audit(actor.user?.id ?? 'instance-owner', 'rotate-edit-link', id, entry?.title);
+    const slug = entry?.slug ?? id;
+    return json({
+      editToken: token,
+      editUrl: `${url.origin}/v/${slug}#${token}`,
+      cloneUrl: `${url.origin.replace('://', `://editor:${token}@`)}/r/${id}`,
+    });
+  }
+
   if (rest === '/bundle' && method === 'GET') {
     const r = (await stub.op(who, { op: 'bundle', at })) as FossilReply<{ files: Record<string, string> }>;
     if (!r.ok || !r.result) return reply(r);

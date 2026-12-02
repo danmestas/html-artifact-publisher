@@ -558,6 +558,22 @@ export class Repo extends DurableObject<Env> {
     return true;
   }
 
+  /**
+   * Generate a new edit token and update Fossil's `editor` sync password in one
+   * transaction. Never stores the plaintext write token; any previous edit link
+   * or editor clone credential stops working at once. Only owners (managers) or
+   * the current edit-link holder may rotate it — never named editors.
+   */
+  async rotateEditToken(caller: Caller): Promise<string | null> {
+    if (caller.permission || (await this.role(caller)) !== 'write') return null;
+    const token = genToken();
+    const hash = await sha256hex(token);
+    const r = run<{ ok: boolean }>(this.ctx.storage, { op: 'setEditorToken', writeToken: token }, undefined, () => {
+      this.ctx.storage.sql.exec(`UPDATE _artifact SET write_hash = ?`, hash);
+    });
+    return r.ok ? token : null;
+  }
+
   async rename(title: string): Promise<void> {
     this.ctx.storage.sql.exec(`UPDATE _artifact SET title = ?`, title);
   }

@@ -10,7 +10,7 @@ export const COPY_PRINT_CSS = `@media print {
 
 // Serialized into the existing opaque frame. Only the parent can request a
 // copy; the parent revalidates and sanitizes the returned HTML independently.
-export function pageRenderedCopy(render) {
+export function pageRenderedCopy(render, allowSave = true) {
   function capture() {
     const root = document.documentElement.cloneNode(true);
     const source = [document.documentElement, ...document.documentElement.querySelectorAll('*')];
@@ -62,11 +62,73 @@ export function pageRenderedCopy(render) {
   });
   addEventListener('keydown', event => {
     if (!event.isTrusted || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
-    const action = event.key.toLowerCase() === 's' ? 'save' : event.key.toLowerCase() === 'p' ? 'print' : '';
+    const key = event.key.toLowerCase();
+    const action = (allowSave && key === 's') ? 'save' : key === 'p' ? 'print' : '';
     if (!action) return;
     event.preventDefault();
     if (!event.repeat) parent.postMessage({ __artifactCopyShortcut: 1, render, action }, '*');
   }, true);
+}
+
+/**
+ * Print an already-sanitized, script-free rendered copy via a hidden iframe on
+ * the current page — no popups, no popup-blocker failures, and no stray tabs.
+ * `sandbox="allow-modals allow-same-origin"` intentionally omits `allow-scripts`
+ * so the browser itself blocks all script execution inside the print frame.
+ */
+export function printRenderedCopy(url, { isCurrent = () => true, revoke = true } = {}) {
+  document.getElementById('printFrame')?.remove();
+  return new Promise((resolve, reject) => {
+    const frame = document.createElement('iframe');
+    frame.id = 'printFrame';
+    frame.setAttribute('sandbox', 'allow-modals allow-same-origin');
+    frame.setAttribute('aria-hidden', 'true');
+    frame.setAttribute('tabindex', '-1');
+    frame.style.cssText = 'position:fixed;left:-99999px;top:0;width:100vw;height:100vh;border:0;pointer-events:none;';
+    let settled = false;
+    let cleaned = false;
+    let cleanupTimer = null;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearTimeout(loadTimer);
+      clearTimeout(cleanupTimer);
+      frame.remove();
+      if (revoke) URL.revokeObjectURL(url);
+    };
+    const fail = error => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const loadTimer = setTimeout(() => fail(new Error('The print document took too long to load. Try again.')), 15000);
+    frame.addEventListener('error', () => fail(new Error('Could not load the print document.')), { once: true });
+    const onLoad = async () => {
+      if (frame.contentWindow?.location?.href !== url) return;
+      frame.removeEventListener('load', onLoad);
+      clearTimeout(loadTimer);
+      if (settled || !isCurrent()) { cleanup(); if (!settled) { settled = true; resolve(false); } return; }
+      try {
+        const win = frame.contentWindow;
+        const doc = frame.contentDocument;
+        if (!win || !doc) throw new Error('Print window unavailable.');
+        if (doc.fonts?.ready) await Promise.race([doc.fonts.ready.catch(() => {}), new Promise(r => setTimeout(r, 2000))]);
+        if (settled || !isCurrent()) { cleanup(); if (!settled) { settled = true; resolve(false); } return; }
+        win.addEventListener('afterprint', () => setTimeout(cleanup, 250), { once: true });
+        settled = true;
+        win.focus();
+        win.print();
+        cleanupTimer = setTimeout(cleanup, 120000);
+        resolve(true);
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error('Could not open the print dialog.'));
+      }
+    };
+    frame.addEventListener('load', onLoad);
+    frame.src = url;
+    document.body.append(frame);
+  });
 }
 
 /** Parent-side sanitizer and resource packer. Never fetch a URL supplied by HTML:

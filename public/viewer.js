@@ -16,7 +16,7 @@ import { typeOf } from './blobs.js';
 import { pagePins } from './page-pins.js';
 import { pageAppearance } from './page-appearance.js';
 import { backdropColor, pageBackdrop, chooseCanvas } from './backdrop.js';
-import { COPY_MAX_BYTES, COPY_PRINT_CSS, pageRenderedCopy, prepareRenderedCopy } from './rendered-copy.js';
+import { COPY_MAX_BYTES, COPY_PRINT_CSS, pageRenderedCopy, prepareRenderedCopy, printRenderedCopy } from './rendered-copy.js';
 import { safeReturnTo, signinUrl, threadRef } from './auth-return.js';
 import { createDraftStore } from './comment-drafts.js';
 
@@ -117,6 +117,10 @@ function viewerFragment(hash) {
 let art = null;      // the Artifact API client
 let link = null;     // { token, at } from the fragment
 let info = null;     // { title, role, tip, timeline } as last loaded
+let accountInfo = null; // cookie-only GET /api/artifacts/:id when link.token is set and signed-in account has permissions
+let accountInfoEpoch = -1;
+let accountInfoId = '';
+let sessionEditToken = ''; // edit token freshly generated in this tab; never persisted
 let shown = null;    // { checkin, files, blobs } being shown
 let frameUrl = '';   // blob: URL of the rendered page, revoked on the next render
 let renders = 0;     // a newer render() supersedes one still awaiting diagrams or fonts
@@ -198,6 +202,7 @@ function acceptSessionAccount(id) {
   sessionCheckedAt = Date.now();
   sessionCheckedEpoch = identityEpoch;
   paintSignin();
+  if (id && link?.token && art?.id) loadAccountInfo();
 }
 
 /**
@@ -320,6 +325,10 @@ function forgetAccount(previous = null) {
     clearIdentityDrafts(previousPrincipal);
   }
   libraryCache = { at: 0, items: null, error: '', accountId: null };
+  accountInfo = null;
+  accountInfoEpoch = -1;
+  accountInfoId = '';
+  sessionEditToken = '';
   people = { grants: [], users: [], ownerId: '' };
   peopleLoaded = false;
   $('peopleForm').reset();
@@ -450,9 +459,10 @@ function scopeCurrent(scope, { allowGuestNaming = false } = {}) {
  * opens the content must not act on a management panel restored from a stale
  * page, and a signed-out or switched account writes nothing.
  */
-async function managementAuthorization() {
+async function managementAuthorization({ allowWrite = false } = {}) {
   const current = await confirmAccount({ fresh: true });
-  if (!current || !info?.canManage) return false;
+  const auth = shareAuthority();
+  if (!current || !(auth.canManage || (allowWrite && auth.canWrite))) return false;
   return true;
 }
 
@@ -678,6 +688,56 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
+/**
+ * Effective sharing and management authority for the current viewer tab.
+ * When a signed-in owner opens their own document via a capability link (such
+ * as a read-only link), the embedded content still honours the link while the
+ * signed-in account cookie (`accountInfo`) supplies management and link
+ * generation rights.
+ */
+function shareAuthority() {
+  const canManage = Boolean(info?.canManage || accountInfo?.canManage);
+  const canWrite = Boolean(info?.role === 'write' || accountInfo?.role === 'write');
+  const canEditLink = Boolean(canManage || (info?.role === 'write' && link?.token));
+  const readToken = info?.readToken || accountInfo?.readToken || (info?.role === 'read' && link?.token ? link.token : '');
+  const commentToken = info?.commentToken || accountInfo?.commentToken || '';
+  const cleanToken = info?.cleanToken || accountInfo?.cleanToken || '';
+  const editToken = (info?.role === 'write' && link?.token) ? link.token : sessionEditToken;
+  const useAccountManage = info?.role !== 'write' && Boolean(accountInfo?.canManage || accountInfo?.role === 'write');
+  return { canManage, canWrite, canEditLink, readToken, commentToken, cleanToken, editToken, useAccountManage };
+}
+
+/**
+ * When viewing via a capability link while signed in, ask the server via the
+ * session cookie alone (no Authorization header) whether the signed-in account
+ * owns or edits this artifact, without altering server-side token isolation.
+ */
+async function loadAccountInfo() {
+  if (!link?.token || !art?.id || !accountId) return;
+  if (accountInfoEpoch === identityEpoch && accountInfoId === art.id) return;
+  const epoch = identityEpoch, owner = accountId, id = art.id;
+  accountInfoEpoch = epoch;
+  accountInfoId = id;
+  try {
+    const res = await fetch(`/api/artifacts/${encodeURIComponent(id)}`, { credentials: 'same-origin', cache: 'no-store' });
+    if (!stillCurrent(epoch, owner) || art?.id !== id) return;
+    if (!res.ok) { accountInfo = null; return; }
+    const data = await res.json().catch(() => null);
+    if (!stillCurrent(epoch, owner) || art?.id !== id) return;
+    accountInfo = (data?.canManage || data?.role === 'write') ? data : null;
+    if (accountInfo && info && shown) {
+      renderChrome();
+      if (!$('shareMenu').hidden) {
+        loadPublications();
+        loadPeople();
+        guestUI.loadGuests();
+      }
+    }
+  } catch {
+    // Offline or unavailable: keep the capability view intact.
+  }
+}
+
 function renderChrome() {
   const latest = shown.checkin === info.tip;
   const index = info.timeline.findIndex(c => c.uuid === shown.checkin);
@@ -705,7 +765,7 @@ function renderChrome() {
   $('titleHint').hidden = false;
   $('commentForm').hidden = !can.commentBox || $('threadPanel').dataset.mode !== 'draft';
   // Named viewers and editors see an account role; capability links manage by token.
-  const accountManage = !!info.canManage;
+  const accountManage = shareAuthority().canManage;
   $('deleteBtn').hidden = !writer || (!link.token && !accountManage);
   $('uploadFilesBtn').hidden = $('uploadFolderBtn').hidden = !writer;
   $('renameBtn').hidden = $('expirationBtn').hidden = $('archiveBtn').hidden = !accountManage;
@@ -737,7 +797,7 @@ function renderChrome() {
  */
 function renderAuthority() {
   const note = $('authorityNote');
-  const accountManage = !!info.canManage;
+  const accountManage = shareAuthority().canManage;
   const viaLink = !!link.token;
   let text = '';
   if (accountManage && viaLink) text = 'Signed in with management access. This link also grants its own access on its own.';
@@ -2598,10 +2658,10 @@ function renderVersions() {
 // ─── Manage: rename, expiration, archive (signed-in management only) ───────
 
 /** A same-origin cookie call. Never a capability Authorization header. */
-async function manageRequest(path, { method = 'GET', body } = {}) {
+async function manageRequest(path, { method = 'GET', body, allowWrite = false } = {}) {
   // Reads may use the page's last confirmed identity; a write revalidates it
   // first so a restored page cannot change an artifact after sign-out.
-  if (method !== 'GET' && !(await managementAuthorization())) {
+  if (method !== 'GET' && !(await managementAuthorization({ allowWrite }))) {
     throw new Error('Sign in again to manage this artifact.');
   }
   const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
@@ -2662,7 +2722,7 @@ $('renameBtn').addEventListener('click', () => {
 });
 $('renameForm').addEventListener('submit', async e => {
   e.preventDefault();
-  if (!info.canManage) return;
+  if (!shareAuthority().canManage) return;
   const title = $('renameTitle').value.trim();
   if (!title) { $('renameStatus').textContent = 'A title is required.'; return; }
   const submit = $('renameForm').querySelector('[type=submit]');
@@ -2705,7 +2765,7 @@ $('expiryMode').addEventListener('change', () => {
 });
 $('expirationForm').addEventListener('submit', async e => {
   e.preventDefault();
-  if (!info.canManage) return;
+  if (!shareAuthority().canManage) return;
   let expiresAt;
   if ($('expiryMode').value === 'never') expiresAt = null;
   else {
@@ -2779,7 +2839,7 @@ function confirmDialog({ title, body, confirmLabel, danger = false, typed = '' }
 
 $('archiveBtn').addEventListener('click', async () => {
   closePopovers();
-  if (!info.canManage) return;
+  if (!shareAuthority().canManage) return;
   // The artifact info carries no archive flag, so archive is a one-way action
   // here; Archived in the library is where it is restored.
   const ok = await confirmDialog({
@@ -2818,7 +2878,7 @@ function personName(user) {
 }
 
 async function loadPeople(refetch = false) {
-  if (!info?.canManage) return false;
+  if (!shareAuthority().canManage) return false;
   if (peopleLoading) return false;
   if (peopleLoaded && !refetch) { renderPeople(); return true; }
   peopleLoading = true;
@@ -2849,7 +2909,7 @@ async function loadPeople(refetch = false) {
 
 function renderPeople() {
   syncShareTabs();
-  if (!info?.canManage) return;
+  if (!shareAuthority().canManage) return;
   const busy = peopleLoading || peopleSaving;
   $('peopleError').textContent = peopleError;
   $('peopleError').hidden = !peopleError;
@@ -2881,7 +2941,7 @@ function renderPeople() {
 }
 
 async function saveGrant(userId, permission, control) {
-  if (peopleLoading || peopleSaving || !info.canManage) return;
+  if (peopleLoading || peopleSaving || !shareAuthority().canManage) return;
   peopleSaving = true;
   peopleError = '';
   control.disabled = true;
@@ -2925,7 +2985,7 @@ function applyGrant(userId, permission) {
 
 $('peopleForm').addEventListener('submit', async e => {
   e.preventDefault();
-  if (peopleLoading || peopleSaving || !info.canManage) return;
+  if (peopleLoading || peopleSaving || !shareAuthority().canManage) return;
   const userId = $('peoplePick').value;
   if (!userId) { peopleError = 'Choose a person to add.'; renderPeople(); return; }
   await saveGrant(userId, $('peoplePermission').value, $('peopleForm').querySelector('[type=submit]'));
@@ -2941,7 +3001,7 @@ let moreLinksOpen = false;
 let guestCount = 0;
 
 function syncShareTabs() {
-  const canManage = !!info?.canManage;
+  const canManage = shareAuthority().canManage;
   if (!canManage) shareTab = 'links';
   $('shareTabs').hidden = !canManage;
   const peopleTotal = people.grants.length + guestCount;
@@ -3023,14 +3083,25 @@ function shareRow(id, label, hint, value, { secret = false, qualifier = '' } = {
   return el('div', { className: 'share-row' }, head, shareShowUrls ? copyWrap : null);
 }
 
+function setKnownToken(key, value) {
+  if (info) { if (value) info[key] = value; else delete info[key]; }
+  if (accountInfo) { if (value) accountInfo[key] = value; else delete accountInfo[key]; }
+}
+
+async function linkMutation(suffix, method, artCall) {
+  const auth = shareAuthority();
+  if (auth.useAccountManage || !link?.token) return manageRequest(managePath(suffix), { method, allowWrite: true });
+  return artCall();
+}
+
 /**
  * The comment link, with a way to replace it when it leaks. The first click
  * asks; a second, within ten seconds, cuts off the old link. The state lives
  * outside the row because the Share menu re-renders while it is open.
  */
 let commentRenew = { state: 'idle', timer: 0, error: '' };
-function commentLinkRow() {
-  const row = shareRow('commentLink', 'Comment link', 'Comment, attach files, resolve threads, and wake responders.', linkWith(info.commentToken), { secret: true });
+function commentLinkRow(commentToken) {
+  const row = shareRow('commentLink', 'Comment link', 'Comment, attach files, resolve threads, and wake responders.', linkWith(commentToken), { secret: true });
   const label = { idle: commentRenew.error || 'New link', asking: 'Old link stops working. Replace?', busy: 'Replacing…' }[commentRenew.state];
   const renew = el('button', { type: 'button', className: 'renew text-btn', textContent: label, disabled: commentRenew.state === 'busy' });
   renew.addEventListener('click', async () => {
@@ -3042,10 +3113,14 @@ function commentLinkRow() {
     }
     commentRenew = { state: 'busy', timer: 0, error: '' };
     renderShare();
+    const epoch = identityEpoch, owner = accountId, id = art.id;
     try {
-      info.commentToken = (await art.newCommentLink()).commentToken;
+      const res = await linkMutation('comment-link', 'POST', () => art.newCommentLink());
+      if (shareAuthority().useAccountManage && (!stillCurrent(epoch, owner) || art?.id !== id)) return;
+      setKnownToken('commentToken', res.commentToken);
       commentRenew = { state: 'idle', timer: 0, error: '' };
     } catch (e) {
+      if (shareAuthority().useAccountManage && (!stillCurrent(epoch, owner) || art?.id !== id)) return;
       commentRenew = { state: 'idle', timer: 0, error: `Could not replace: ${e.message}` };
     }
     renderShare();
@@ -3054,10 +3129,80 @@ function commentLinkRow() {
   return row;
 }
 
+let editLinkState = { busy: false, error: '' };
+async function rotateEditLink() {
+  if (editLinkState.busy) return;
+  const auth = shareAuthority();
+  if (!auth.canEditLink) return;
+  const ok = await confirmDialog({
+    title: auth.editToken ? 'Replace edit link?' : 'Generate a new edit link?',
+    body: 'This creates a new edit link and editor Fossil clone URL. Any previous edit link or editor Fossil clone credentials will stop working immediately.',
+    confirmLabel: auth.editToken ? 'Replace edit link' : 'Generate edit link',
+    danger: true,
+  });
+  if (!ok) return;
+  editLinkState = { busy: true, error: '' };
+  renderShare();
+  const epoch = identityEpoch, owner = accountId, id = art.id;
+  try {
+    const res = auth.canManage
+      ? await manageRequest(managePath('edit-link'), { method: 'POST' })
+      : await art.newEditLink();
+    if (auth.canManage && (!stillCurrent(epoch, owner) || art?.id !== id)) return;
+    if (info?.role === 'write' && link?.token) {
+      link = { ...link, token: res.editToken };
+      art = new Artifact(location.origin, art.id, res.editToken);
+      history.replaceState(null, '', fragment(link));
+      sessionEditToken = '';
+    } else {
+      sessionEditToken = res.editToken;
+    }
+    moreLinksOpen = true;
+    editLinkState = { busy: false, error: '' };
+    notice('New edit link generated. Previous edit links stopped working.');
+  } catch (e) {
+    if (auth.canManage && (!stillCurrent(epoch, owner) || art?.id !== id)) return;
+    editLinkState = { busy: false, error: `Could not generate edit link: ${e.message}` };
+  }
+  renderShare();
+}
+
+function editLinkRow(editToken) {
+  const row = shareRow('editLink', 'Edit link', 'Can publish new versions and delete. Share only with editors.', linkWith(editToken), { secret: true });
+  const renew = el('button', {
+    id: 'renewEditLink',
+    type: 'button',
+    className: 'renew text-btn',
+    textContent: editLinkState.busy ? 'Replacing…' : (editLinkState.error || 'New link'),
+    disabled: editLinkState.busy,
+  });
+  renew.addEventListener('click', () => rotateEditLink());
+  row.append(el('div', { className: 'share-row-actions' }, renew));
+  return row;
+}
+
+function generateEditLinkRow() {
+  const btn = el('button', {
+    id: 'generateEditLink',
+    type: 'button',
+    textContent: editLinkState.busy ? 'Generating…' : 'Generate',
+    disabled: editLinkState.busy,
+  });
+  btn.addEventListener('click', () => rotateEditLink());
+  const head = el('div', { className: 'share-row-top' },
+    el('label', { htmlFor: 'generateEditLink' },
+      el('span', {}, 'Edit link', el('span', { className: 'private', textContent: '· Private' })),
+      el('span', { className: 'hint', textContent: 'Publish new versions, delete, and clone with Fossil. Not stored — generating one replaces any previous edit link.' })),
+    el('div', { className: 'copy' }, btn));
+  const row = el('div', { className: 'share-row' }, head);
+  if (editLinkState.error) row.append(el('p', { className: 'clean-note danger', textContent: editLinkState.error }));
+  return row;
+}
+
 let cleanLinkState = { state: 'idle', timer: 0, error: '' };
-function readLinkRow(readToken, canManageClean) {
-  const usingClean = canManageClean && cleanModeChecked && Boolean(info.cleanToken);
-  const url = usingClean ? cleanLinkWith(info.cleanToken) : linkWith(readToken);
+function readLinkRow(readToken, canManageClean, cleanToken) {
+  const usingClean = canManageClean && cleanModeChecked && Boolean(cleanToken);
+  const url = usingClean ? cleanLinkWith(cleanToken) : linkWith(readToken);
   const hint = usingClean
     ? 'Latest version only · no toolbar, version history, or comments.'
     : 'All versions and comments, no edit.';
@@ -3074,7 +3219,7 @@ function readLinkRow(readToken, canManageClean) {
       renderShare();
       return;
     }
-    if (info.cleanToken) {
+    if (shareAuthority().cleanToken) {
       cleanModeChecked = true;
       cleanLinkState = { state: 'idle', timer: 0, error: '' };
       renderShare();
@@ -3082,11 +3227,15 @@ function readLinkRow(readToken, canManageClean) {
     }
     cleanLinkState = { state: 'busy', timer: 0, error: '' };
     renderShare();
+    const epoch = identityEpoch, owner = accountId, id = art.id;
     try {
-      info.cleanToken = (await art.newCleanLink()).cleanToken;
+      const res = await linkMutation('clean-link', 'POST', () => art.newCleanLink());
+      if (shareAuthority().useAccountManage && (!stillCurrent(epoch, owner) || art?.id !== id)) return;
+      setKnownToken('cleanToken', res.cleanToken);
       cleanModeChecked = true;
       cleanLinkState = { state: 'idle', timer: 0, error: '' };
     } catch (e) {
+      if (shareAuthority().useAccountManage && (!stillCurrent(epoch, owner) || art?.id !== id)) return;
       cleanModeChecked = false;
       cleanLinkState = { state: 'idle', timer: 0, error: `Could not enable clean link: ${e.message}` };
     }
@@ -3109,10 +3258,14 @@ function readLinkRow(readToken, canManageClean) {
       }
       cleanLinkState = { state: 'busy', timer: 0, error: '' };
       renderShare();
+      const epoch = identityEpoch, owner = accountId, id = art.id;
       try {
-        info.cleanToken = (await art.newCleanLink()).cleanToken;
+        const res = await linkMutation('clean-link', 'POST', () => art.newCleanLink());
+        if (shareAuthority().useAccountManage && (!stillCurrent(epoch, owner) || art?.id !== id)) return;
+        setKnownToken('cleanToken', res.cleanToken);
         cleanLinkState = { state: 'idle', timer: 0, error: '' };
       } catch (e) {
+        if (shareAuthority().useAccountManage && (!stillCurrent(epoch, owner) || art?.id !== id)) return;
         cleanLinkState = { state: 'idle', timer: 0, error: `Could not replace: ${e.message}` };
       }
       renderShare();
@@ -3128,12 +3281,15 @@ function readLinkRow(readToken, canManageClean) {
       clearTimeout(cleanLinkState.timer);
       cleanLinkState = { state: 'busy', timer: 0, error: '' };
       renderShare();
+      const epoch = identityEpoch, owner = accountId, id = art.id;
       try {
-        await art.revokeCleanLink();
-        delete info.cleanToken;
+        await linkMutation('clean-link', 'DELETE', () => art.revokeCleanLink());
+        if (shareAuthority().useAccountManage && (!stillCurrent(epoch, owner) || art?.id !== id)) return;
+        setKnownToken('cleanToken', '');
         cleanModeChecked = false;
         cleanLinkState = { state: 'idle', timer: 0, error: '' };
       } catch (e) {
+        if (shareAuthority().useAccountManage && (!stillCurrent(epoch, owner) || art?.id !== id)) return;
         cleanLinkState = { state: 'idle', timer: 0, error: `Could not disable: ${e.message}` };
       }
       renderShare();
@@ -3144,7 +3300,7 @@ function readLinkRow(readToken, canManageClean) {
   const box = el('div', { className: 'clean-option', 'data-active': String(usingClean) }, checkRow);
   if (!usingClean && cleanLinkState.error) {
     box.append(el('p', { className: 'clean-note danger', textContent: cleanLinkState.error }));
-  } else if (!usingClean && info.cleanToken) {
+  } else if (!usingClean && cleanToken) {
     box.append(el('p', { className: 'clean-note', textContent: 'Clean link is still active for recipients who already have it. Check the box to copy or disable it.' }));
   }
   row.append(box);
@@ -3208,7 +3364,7 @@ function renderPublications() {
     if (live) actions.append(el('a', { textContent: 'Open', href: publication.url, target: '_blank', rel: 'noopener noreferrer' }));
     const remove = el('button', { type: 'button', className: 'danger', textContent: 'Unpublish', disabled: publicationBusy });
     remove.addEventListener('click', async () => {
-      if (publicationBusy || !info.canManage) return;
+      if (publicationBusy || !shareAuthority().canManage) return;
       const ok = await confirmDialog({
         title: 'Unpublish public snapshot',
         body: `Unpublish snapshot ${shortId(publication.checkin)}? Its public link will stop working. The private artifact and history will not change. Copies already downloaded cannot be recalled.`,
@@ -3243,7 +3399,7 @@ function renderPublications() {
 }
 
 async function loadPublications(append = false) {
-  if (!info?.canManage || publicationLoading) return;
+  if (!shareAuthority().canManage || publicationLoading) return;
   publicationLoading = true;
   const epoch = identityEpoch, owner = accountId;
   renderPublications();
@@ -3264,7 +3420,7 @@ async function loadPublications(append = false) {
 
 $('publicationMore').addEventListener('click', () => loadPublications(true));
 $('publishPublic').addEventListener('click', async () => {
-  if (publicationBusy || !info.canManage) return;
+  if (publicationBusy || !shareAuthority().canManage) return;
   const at = shown.checkin;
   if (!(await confirmDialog({
     title: `Publish version ${shortId(at)} publicly?`,
@@ -3296,11 +3452,11 @@ $('publishPublic').addEventListener('click', async () => {
 });
 
 function renderShare() {
-  const can = controls(info);
+  const auth = shareAuthority();
   guestUI.render();
   $('publishPublic').disabled = publicationBusy;
   $('publishPublic').textContent = publicationBusy ? 'Working…' : `Publish version ${shortId(shown.checkin)}`;
-  if (info.canManage) {
+  if (auth.canManage) {
     $('libraryLinkSlot').replaceChildren(shareRow('libraryLink', 'Sign-in link',
       'Only the owner, instance owner, and people with named access can open this link after signing in.',
       location.origin + location.pathname));
@@ -3310,45 +3466,44 @@ function renderShare() {
     $('libraryLinkSlot').replaceChildren();
     syncShareTabs();
   }
-  if (!link.token) {
-    const primary = [];
-    if (!info.canManage) {
-      primary.push(shareRow('libraryLink', 'Sign-in link',
-        'Only the owner, instance owner, and people with named access can open this link after signing in.',
-        location.origin + location.pathname));
-    }
-    if (info.canManage && info.readToken) {
-      primary.push(readLinkRow(info.readToken, can.edit));
-    }
-    const more = [];
-    if (can.commentLink) more.push(commentLinkRow());
-    $('shareRows').replaceChildren(...[
-      ...primary,
-      moreLinksDisclosure(more, 'More links (Comment)'),
-    ].filter(Boolean));
-    $('shareFoot').textContent = info.canManage && info.readToken
-      ? (info.expiresAt ? `Expires ${new Date(info.expiresAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}` : 'Does not expire')
-      : 'This link does not grant access on its own.';
-    return;
+
+  const primary = [];
+  if (!link.token && !auth.canManage) {
+    primary.push(shareRow('libraryLink', 'Sign-in link',
+      'Only the owner, instance owner, and people with named access can open this link after signing in.',
+      location.origin + location.pathname));
   }
-  const writer = can.edit;
-  // A comment link is not a Fossil login, and holders of one see no other link.
-  const reader = info.role === 'read';
-  const readToken = writer ? info.readToken : reader ? link.token : null;
-  const login = writer ? 'editor' : 'viewer';
-  const clone = `fossil clone ${location.origin.replace('://', `://${login}:${link.token}@`)}/r/${art.id}`;
-  const more = [
-    can.commentLink ? commentLinkRow() : null,
-    writer ? shareRow('editLink', 'Edit link', 'Can publish new versions and delete. Share only with editors.', linkWith(link.token), { secret: true }) : null,
-    writer || reader ? shareRow('cloneCmd', 'Clone with Fossil', writer ? 'The whole history, to edit locally and push back.' : 'The whole history, read-only.', clone, { secret: writer }) : null,
-  ].filter(Boolean);
+  if (auth.readToken) {
+    primary.push(readLinkRow(auth.readToken, auth.canWrite, auth.cleanToken));
+  }
+
+  const more = [];
+  if (auth.canWrite && auth.commentToken) more.push(commentLinkRow(auth.commentToken));
+  if (auth.editToken) {
+    more.push(editLinkRow(auth.editToken));
+    const clone = `fossil clone ${location.origin.replace('://', `://editor:${auth.editToken}@`)}/r/${art.id}`;
+    more.push(shareRow('cloneCmd', 'Clone with Fossil', 'The whole history, to edit locally and push back.', clone, { secret: true }));
+  } else {
+    if (auth.canEditLink) more.push(generateEditLinkRow());
+    if (link.token && info.role === 'read') {
+      const clone = `fossil clone ${location.origin.replace('://', `://viewer:${link.token}@`)}/r/${art.id}`;
+      more.push(shareRow('cloneCmd', 'Clone with Fossil', 'The whole history, read-only.', clone));
+    }
+  }
+
+  const moreNames = [];
+  if (auth.canWrite && auth.commentToken) moreNames.push('Comment');
+  if (auth.canEditLink) moreNames.push('Edit');
+  if (auth.editToken || auth.canEditLink || (link.token && info.role === 'read')) moreNames.push('Fossil');
+  const summaryLabel = moreNames.length ? `More links (${moreNames.join(', ')})` : 'More links';
+
   $('shareRows').replaceChildren(...[
-    readToken ? readLinkRow(readToken, writer) : null,
-    moreLinksDisclosure(more, writer ? 'Private & developer links (Comment, Edit, Fossil)' : 'Developer link (Fossil clone)'),
+    ...primary,
+    moreLinksDisclosure(more, summaryLabel),
   ].filter(Boolean));
-  $('shareFoot').textContent = info.expiresAt
-    ? `Expires ${new Date(info.expiresAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}`
-    : 'Does not expire';
+  $('shareFoot').textContent = (auth.readToken || link.token)
+    ? (info.expiresAt ? `Expires ${new Date(info.expiresAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}` : 'Does not expire')
+    : 'This link does not grant access on its own.';
 }
 
 // ─── Popovers: one open at a time; Escape or a click elsewhere closes it ────
@@ -3485,7 +3640,7 @@ async function startSidebar() {
       return;
     }
     showAccountChrome();
-    await loadLibrary();
+    await Promise.all([loadLibrary(), loadAccountInfo()]);
   } catch {
     // Offline or no accounts on this instance: the artifact itself still works.
     sidebarUnavailable = true;
@@ -3646,6 +3801,7 @@ function cancelRenderedCopies() {
   for (const pending of renderedCopies.values()) { clearTimeout(pending.timer); pending.reject(new Error('The document or account changed. Try again.')); }
   renderedCopies.clear();
   for (const id of ['renderedCopyDialog', 'renderedCopyReady']) document.getElementById(id)?.close();
+  document.getElementById('printFrame')?.remove();
 }
 function copyScope() {
   return { epoch: readerEpoch, artifact: art?.id, version: shown?.checkin, render: renders, page: $('frame').contentWindow };
@@ -3735,42 +3891,25 @@ function offerRenderedDownload(url, filename, scope, warnings) {
 async function exportRenderedCopy(action) {
   if (renderedCopyBusy || document.getElementById('renderedCopyReady') || !shown || !frameReady) return;
   const scope = copyScope();
-  const popup = action === 'print' ? window.open('about:blank', '_blank') : null;
-  if (action === 'print' && !popup) { notice('Allow the print window, then choose Print again.'); return; }
-  if (popup) popup.opener = null;
   renderedCopyBusy = true; closePopovers();
   notice(action === 'print' ? 'Preparing the whole document for printing…' : 'Preparing a portable rendered copy…');
   try {
     await verifyCopyAccess(scope);
     const source = await captureRenderedCopy(scope);
     if (!copyCurrent(scope)) throw new Error('The document changed. Try again.');
-    const copy = await prepareRenderedCopy(source, { origin: location.origin, blobs: shown.blobs, nonce: NONCE, omit: [link?.token, info?.readToken, info?.commentToken, info?.cleanToken] });
+    const copy = await prepareRenderedCopy(source, { origin: location.origin, blobs: shown.blobs, nonce: NONCE, omit: [link?.token, info?.readToken, info?.commentToken, info?.cleanToken, accountInfo?.readToken, accountInfo?.commentToken, accountInfo?.cleanToken, sessionEditToken] });
     await verifyCopyAccess(scope);
     const url = URL.createObjectURL(new Blob([copy.html], { type: 'text/html;charset=utf-8' }));
-    setTimeout(() => URL.revokeObjectURL(url), 120000);
     if (action === 'save') {
+      setTimeout(() => URL.revokeObjectURL(url), 120000);
       const name = (copy.title || info.title || 'artifact').replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '') || 'artifact';
       offerRenderedDownload(url, `${name.slice(0, 100)}-${shortId(scope.version)}.html`, scope, copy.warnings);
       notice('Rendered copy ready. Choose Save HTML to save the file.');
     } else {
-      popup.location.replace(url);
-      const deadline = Date.now() + 15000;
-      const timer = setInterval(() => {
-        if (popup.closed || !copyCurrent(scope) || Date.now() > deadline) {
-          clearInterval(timer);
-          if (!popup.closed && !copyCurrent(scope)) popup.close();
-          return;
-        }
-        try {
-          if (popup.location.protocol === 'blob:' && popup.document.readyState === 'complete') {
-            clearInterval(timer); popup.focus(); popup.print();
-          }
-        } catch { clearInterval(timer); notice('The print window is ready. Use its browser Print command.'); }
-      }, 100);
       notice(copy.warnings.length ? 'Print copy ready with a media warning. ZIP retains the original files.' : 'Print copy ready. The whole rendered document is included.');
+      await printRenderedCopy(url, { isCurrent: () => copyCurrent(scope) });
     }
   } catch (error) {
-    if (popup && !popup.closed) popup.close();
     if (copyCurrent(scope)) notice(`Could not export: ${error.message}`);
   } finally { renderedCopyBusy = false; }
 }
@@ -3917,7 +4056,7 @@ async function reload(show) {
 
 const guestUI = guestPanel({
   artifact: () => art,
-  info: () => info,
+  info: () => info ? { ...info, canManage: shareAuthority().canManage } : info,
   account: () => confirmAccount({ fresh: true }),
   current: async expected => (await confirmAccount({ fresh: true })) === expected,
   manage: manageRequest,

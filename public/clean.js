@@ -6,7 +6,7 @@ import { Artifact } from './client.js';
 import { renderDiagrams } from './diagrams.js';
 import { embedFonts } from './fonts.js';
 import { setArtifactFavicon, resolveIcon } from './icons.js';
-import { COPY_MAX_BYTES, COPY_PRINT_CSS, pageRenderedCopy, prepareRenderedCopy } from './rendered-copy.js';
+import { COPY_MAX_BYTES, COPY_PRINT_CSS, pageRenderedCopy, prepareRenderedCopy, printRenderedCopy } from './rendered-copy.js';
 
 const $ = id => document.getElementById(id);
 const NONCE = document.querySelector('meta[name="artifact-nonce"]')?.content ?? '';
@@ -50,7 +50,6 @@ let frameReady = false;
 let shown = null;
 let currentToken = '';
 let printBusy = false;
-let printRequests = 0;
 const pendingPrint = new Map();
 
 function fail(message = 'This page is unavailable.') {
@@ -64,47 +63,43 @@ function fail(message = 'This page is unavailable.') {
 function captureForPrint() {
   const frame = $('frame');
   if (!frameReady || !frame.contentWindow) return Promise.reject(new Error('Page not ready'));
-  const id = ++printRequests;
+  const request = crypto.randomUUID();
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { pendingPrint.delete(id); reject(new Error('Print capture timed out')); }, 15000);
-    pendingPrint.set(id, { resolve, reject, timer });
-    frame.contentWindow.postMessage({ __renderedCopy: 1, id, run: 1, maxBytes: COPY_MAX_BYTES }, '*');
+    const timer = setTimeout(() => { pendingPrint.delete(request); reject(new Error('Print capture timed out')); }, 15000);
+    pendingPrint.set(request, { resolve, reject, timer });
+    frame.contentWindow.postMessage({ __artifactRenderedCopy: 1, render: 1, request }, '*');
   });
 }
 
 addEventListener('message', event => {
-  const data = event.data;
-  if (event.source !== $('frame')?.contentWindow || !data || data.__renderedCopy !== 1) return;
-  const req = pendingPrint.get(data.id);
-  if (!req) return;
-  pendingPrint.delete(data.id);
-  clearTimeout(req.timer);
-  data.error ? req.reject(new Error(data.error)) : req.resolve(data.result);
+  const d = event.data;
+  if (event.source !== $('frame')?.contentWindow || !d) return;
+  if (d.__artifactRenderedCopy === 1 && d.render === 1) {
+    const req = pendingPrint.get(d.request);
+    if (!req) return;
+    pendingPrint.delete(d.request);
+    clearTimeout(req.timer);
+    if (typeof d.error === 'string') { req.reject(new Error(d.error)); return; }
+    if (typeof d.html !== 'string' || enc.encode(d.html).byteLength > COPY_MAX_BYTES) {
+      req.reject(new Error('Document too large to print'));
+      return;
+    }
+    req.resolve(d.html);
+  } else if (d.__artifactCopyShortcut === 1 && d.render === 1 && d.action === 'print' && navigator.userActivation.isActive) {
+    printDocument();
+  }
 });
 
 async function printDocument() {
   if (printBusy || !shown || !frameReady) return;
-  const popup = window.open('about:blank', '_blank');
-  if (!popup) return;
-  popup.opener = null;
   printBusy = true;
   try {
     const source = await captureForPrint();
     const copy = await prepareRenderedCopy(source, { origin: location.origin, blobs: shown.blobs, nonce: NONCE, omit: [currentToken] });
     const url = URL.createObjectURL(new Blob([copy.html], { type: 'text/html;charset=utf-8' }));
-    setTimeout(() => URL.revokeObjectURL(url), 120000);
-    popup.location.replace(url);
-    const deadline = Date.now() + 15000;
-    const timer = setInterval(() => {
-      if (popup.closed || Date.now() > deadline) { clearInterval(timer); return; }
-      try {
-        if (popup.location.protocol === 'blob:' && popup.document.readyState === 'complete') {
-          clearInterval(timer); popup.focus(); popup.print();
-        }
-      } catch { clearInterval(timer); }
-    }, 100);
+    await printRenderedCopy(url);
   } catch {
-    if (!popup.closed) popup.close();
+    // Keep the clean view untouched if capture or print fails.
   } finally {
     printBusy = false;
   }
@@ -186,7 +181,7 @@ async function render(info, bundle) {
   doc.head.append(printStyle);
   const helper = doc.createElement('script');
   helper.setAttribute('nonce', NONCE);
-  helper.textContent = `(${pageRenderedCopy})(1);\n${ANCHOR_NAV}`;
+  helper.textContent = `(${pageRenderedCopy})(1, false);\n${ANCHOR_NAV}`;
   doc.head.prepend(helper);
 
   if (frameUrl) URL.revokeObjectURL(frameUrl);

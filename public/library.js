@@ -40,11 +40,9 @@ let shownCount = 0;
 let toastTimer;
 let searchTimer;
 let loginToken = '';
-// 'form' | 'sent' | 'expired' | 'reauth'; a captured link shows the verify step instead.
-// 'reauth' means the session is still alive but a security change needs fresh proof.
+// 'form' | 'sent' | 'expired'; a captured link shows the verify step instead.
 let loginState = 'form';
 let sentEmail = '';
-let reauthPending = false; // a security change was refused; the reader must retry it
 let loginChallenge = '';  // 64-hex, generated before the request so the emailed code can be used here
 let loginReturnIsArtifact = false;  // copy only; the server stores and returns the real destination
 let resendTimer;
@@ -181,18 +179,6 @@ async function api(path, { method = 'GET', body } = {}) {
   // account. Callers that cache data also check again after their await.
   if (epoch !== accountEpoch) throw staleAccountRequest();
   if (!response.ok) {
-    // A remembered session may still be alive but too old for a security
-    // change. The server changed nothing. Ask for a fresh sign-in here, with
-    // the page's own destination kept, and never replay the refused action.
-    if (response.status === 403 && data?.reauthRequired === true && user) {
-      reauthPending = true;
-      loginToken = '';
-      loginState = 'reauth';
-      closeDialog();
-      rememberLoginReturn();
-      showLogin();
-      message('login-feedback', 'Sign in again to confirm this security change. Nothing was changed. Retry the change after signing in.');
-    }
     if (response.status === 401 && user) {
       rememberLibraryNavigation();
       user = null;
@@ -342,24 +328,21 @@ function showLogin() {
   $('login').hidden = false;
   loginReturnIsArtifact = destinationIsArtifact(loginDestination());
   const step = loginToken ? 'verify' : loginState;
-  const form = step === 'form' || step === 'expired' || step === 'reauth';
+  const form = step === 'form' || step === 'expired';
   $('login-form').hidden = !form;
   $('sent-panel').hidden = step !== 'sent';
   $('verify-panel').hidden = step !== 'verify';
   $('login-explain').hidden = !form;
-  $('login-title').textContent = step === 'verify' ? 'Finish signing in' : step === 'sent' ? 'Check your inbox' : step === 'expired' ? 'This link has expired' : step === 'reauth' ? 'Confirm it’s you' : 'Sign in to Artifacts';
+  $('login-title').textContent = step === 'verify' ? 'Finish signing in' : step === 'sent' ? 'Check your inbox' : step === 'expired' ? 'This link has expired' : 'Sign in to Artifacts';
   $('login-description').textContent = step === 'verify' ? `You opened a one-time sign-in link for ${location.host}.`
     : step === 'expired' ? `Sign-in links work once and for ${LOGIN_MINUTES} minutes. Ask for a new one below.`
-    : step === 'reauth' ? 'You’re still signed in, but this change needs a fresh sign-in. Nothing was changed. We’ll email you a one-time link or an 8-digit code.'
     : loginReturnIsArtifact ? 'Sign in to continue to this artifact. We’ll email you a one-time link or an 8-digit code. No password.'
     : 'We’ll email you a one-time link or an 8-digit code. No password.';
   $('login-description').hidden = step === 'sent';
   $('login-submit').textContent = step === 'expired' ? 'Email me a new link' : 'Email me a sign-in link';
-  $('reauth-cancel').hidden = !(step === 'reauth' && user && !loginToken);
   $('verify-button').textContent = loginReturnIsArtifact ? 'Continue to your artifact' : 'Continue to your library';
-  if ((step === 'expired' || step === 'reauth') && !$('login-email').value) {
-    if (step === 'reauth' && user?.email) $('login-email').value = user.email;
-    else { try { $('login-email').value = sessionStorage.getItem('artifact-login-email') || ''; } catch { /* optional */ } }
+  if (step === 'expired' && !$('login-email').value) {
+    try { $('login-email').value = sessionStorage.getItem('artifact-login-email') || ''; } catch { /* optional */ }
   }
   if (form) $('login-email').focus();
   else if (step === 'verify') $('verify-button').focus();
@@ -396,7 +379,6 @@ function startResendCountdown(seconds = 30) {
 function backToForm() {
   loginToken = '';
   loginState = 'form';
-  reauthPending = false;
   clearTimeout(resendTimer);
   message('login-feedback');
   showLogin();
@@ -406,14 +388,6 @@ function requestLinkError(err) {
   if (err && (err.status === 503 || err.status === 400) && err.message) return err.message;
   return 'The link could not be sent. Try again in a moment, or contact the person who invited you.';
 }
-$('reauth-cancel').addEventListener('click', () => {
-  if (!user) return;
-  reauthPending = false;
-  loginToken = '';
-  loginState = 'form';
-  message('login-feedback');
-  void showApp();
-});
 $('login-form').addEventListener('submit', async e => {
   e.preventDefault();
   const b = e.submitter;
@@ -444,11 +418,6 @@ function finishSignin(data) {
   // Another page (a viewer waiting for this sign-in) may listen for this hint.
   // It carries nothing but "check your cookie again"; no token, no destination.
   signinChannel?.postMessage({ type: 'signed-in' });
-  // A refused security change is retried by the reader, never by this code:
-  // the sign-in only earns a fresh session. The destination is the same either
-  // way, so a library tab returns to its view and an artifact tab opens the
-  // artifact it was reading.
-  reauthPending = false;
   clearTimeout(resendTimer);
   // An artifact destination belongs to the viewer, a different document with
   // its own chrome. Navigate there rather than rendering this shell under /v/.
@@ -2379,16 +2348,6 @@ async function main() {
     const session = await api('/api/session');
     user = session.user;
     adoptAccount(user);
-    // /login?reauth=1 is a request for fresh proof, not navigation. An existing
-    // session must not be forwarded: only a link or code confirmation counts.
-    if (location.pathname === '/login' && new URLSearchParams(location.search).get('reauth') === '1') {
-      loginToken = '';
-      loginState = 'reauth';
-      reauthPending = true;
-      showLogin();
-      if (user) message('login-feedback', 'Sign in again to confirm this security change. Nothing was changed.');
-      return;
-    }
     // Already signed in: /login?returnTo=… goes straight to where it pointed,
     // whether that is a library view or one artifact. Ask for nothing.
     if (user && location.pathname === '/login') {

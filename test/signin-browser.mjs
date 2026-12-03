@@ -32,15 +32,13 @@ export const signinBrowserChecks = [
   'a broadcast hint is not a session',
   'an expired link asks for a new one without consuming anything',
   'a captured link requires explicit confirmation and offers remembering',
-  'a refused security change offers a fresh sign-in and changes nothing',
-  '/login?reauth=1 never forwards an existing session',
 ];
 
 const email = 'owner@example.com';
 const redact = s => String(s).replace(/[a-f0-9]{64}/g, '[redacted]');
 
 /** Drive one signed-out browser through the sign-in interface. */
-export async function signinBrowserQA({ base, api, owner, artifact, output, clearRateLimits, ageSession }) {
+export async function signinBrowserQA({ base, api, owner, artifact, output, clearRateLimits }) {
   const dir = output ?? join(tmpdir(), 'hap-signin-browser-qa');
   mkdirSync(dir, { recursive: true });
   const { run } = browserDriver('signin-browser-qa', { asyncCommands: true });
@@ -265,81 +263,6 @@ export async function signinBrowserQA({ base, api, owner, artifact, output, clea
     await waitFn('document.getElementById("signinAction").hidden===true', 'reader known after confirmation');
     await waitFn('document.getElementById("frame").style.display==="block"', 'the artifact renders');
     await run('screenshot', join(dir, 'library-link-confirm-phone.png'));
-
-    // ── Fresh auth: a refused security change keeps the page and offers one ─
-    if (ageSession) {
-      // A second active account exists to be granted access; inviting and
-      // activating are themselves gated, so they happen on a fresh session.
-      clearRateLimits?.();
-      const freshCookie = await asked('/');
-      const invited = await api('/api/invitations', { method: 'POST', cookie: freshCookie, body: { email: 'granted@example.com', name: 'Granted person' } });
-      assert.equal(invited.status, 200, invited.text);
-      const activated = await api('/api/auth/verify', { method: 'POST', body: { token: new URL(invited.json.loginUrl).hash.slice(7) } });
-      assert.equal(activated.status, 200, activated.text);
-      await run('cookies', 'clear');
-      const remembered = await asked(`/v/${artifactId}`, true);
-      await setSession(remembered);
-      ageSession();
-      await run('open', base + `/v/${artifactId}`);
-      await waitFn('document.getElementById("frame").style.display==="block"', 'artifact renders for the account');
-      assert.equal(await evaluate('document.getElementById("signinAction").hidden'), true, 'a known reader has no sign-in prompt');
-      await evaluate(`(()=>{document.getElementById('shareBtn').click();return true})()`);
-      await waitFn('!document.getElementById("shareMenu").hidden', 'share panel open');
-      await waitFn(`(()=>{const p=document.getElementById('peoplePick');return p&&p.options.length>1})()`, 'a person can be granted access');
-      await evaluate(`(()=>{const p=document.getElementById('peoplePick');p.value=p.options[1].value;document.getElementById('peopleForm').requestSubmit();return true})()`);
-      await waitFn('document.getElementById("reauthAction")&&!document.getElementById("reauthAction").hidden', 'fresh sign-in action after a refused change');
-      const refusal = await evaluate('document.getElementById("toastText").textContent');
-      assert.ok(refusal.includes('Sign in again') && refusal.includes('Nothing was changed'), `the refusal is explicit: ${refusal}`);
-      const reauthHref = await evaluate('document.getElementById("reauthAction").href');
-      const reauthTarget = new URL(reauthHref);
-      assert.equal(reauthTarget.pathname, '/login');
-      assert.equal(reauthTarget.searchParams.get('reauth'), '1', 'the fresh sign-in is marked');
-      assert.equal(reauthTarget.searchParams.get('returnTo'), `/v/${artifactId}`, 'the same artifact is kept');
-      assert.equal(await evaluate('document.getElementById("reauthAction").target'), '_blank', 'it opens in a separate tab');
-      assert.equal(await evaluate('document.getElementById("reauthAction").rel'), 'noopener');
-      assert.equal(await evaluate('document.getElementById("signinAction").hidden'), true, 'one account action at a time');
-      assert.equal(await evaluate('document.getElementById("frame").style.display'), 'block', 'the page still renders');
-      assert.equal((await api(`/api/artifacts/${artifactId}/sharing`, { cookie: remembered })).json.grants?.length ?? 0, 0, 'the refused write changed nothing');
-      // An ungated write (renaming) succeeds on the old session and must not
-      // clear the prompt: only a gated action proves fresh authentication.
-      await evaluate(`(()=>{document.getElementById('shareMenu').hidden=true;document.getElementById('titleBtn').click();return true})()`);
-      await waitFn('!document.getElementById("titleMenu").hidden', 'details panel');
-      await evaluate(`(()=>{document.getElementById('renameBtn').click();return true})()`);
-      await waitFn('document.getElementById("renameDialog").open', 'rename dialog');
-      await run('fill', '#renameTitle', 'Renamed on an old session');
-      await evaluate(`(()=>{document.getElementById('renameForm').requestSubmit();return true})()`);
-      await waitFn('!document.getElementById("renameDialog").open', 'rename saved');
-      assert.equal(await evaluate('document.getElementById("reauthAction").hidden'), false, 'an ungated write does not clear the fresh sign-in prompt');
-      await run('screenshot', join(dir, 'viewer-reauth-required-phone.png'));
-
-      // /login?reauth=1 must not forward the still-valid session.
-      await run('open', base + '/login?reauth=1&returnTo=' + encodeURIComponent(`/v/${artifactId}`));
-      await waitFn('!document.getElementById("login").hidden', 'reauth form');
-      assert.equal(await evaluate('document.getElementById("app").hidden'), true, 'an existing session is not forwarded');
-      assert.equal(await evaluate('document.getElementById("login-title").textContent'), 'Confirm it’s you');
-      assert.ok((await evaluate('document.getElementById("login-feedback").textContent')).includes('Nothing was changed'));
-      assert.equal(await evaluate('document.getElementById("login-form").hidden'), false, 'a link or code is required');
-      assert.equal(await evaluate('document.activeElement.id'), 'login-email');
-      assert.equal(await evaluate('document.getElementById("sent-panel").hidden'), true);
-      await run('screenshot', join(dir, 'library-reauth-phone.png'));
-
-      // A real code earns a fresh session and returns to the artifact.
-      await recordLogin();
-      await run('fill', '#login-email', email);
-      await run('click', '#login-submit');
-      await waitFn('!document.getElementById("sent-panel").hidden', 'sent panel');
-      await run('fill', '#login-code', (await evaluate('window.__login.response')).loginCode);
-      await run('click', '#code-submit');
-      await waitFn(`location.pathname===${JSON.stringify('/v/' + artifactId)}`, 'viewer after reauth');
-      await waitFn('document.getElementById("frame").style.display==="block"', 'artifact renders with the fresh session');
-      // The renewed session may now make the gated change the reader retried.
-      await evaluate(`(()=>{document.getElementById('shareBtn').click();return true})()`);
-      await waitFn('!document.getElementById("shareMenu").hidden', 'share panel open');
-      await waitFn(`(()=>{const p=document.getElementById('peoplePick');return p&&p.options.length>1})()`, 'the grant is still offered');
-      await evaluate(`(()=>{const p=document.getElementById('peoplePick');p.value=p.options[1].value;document.getElementById('peopleForm').requestSubmit();return true})()`);
-      await waitFn(`(()=>{const p=document.getElementById('peopleStatus');return p&&/saved|access/i.test(p.textContent)&&!/sign in again/i.test(p.textContent)})()`, 'the retried grant succeeds');
-      assert.equal(await evaluate('document.getElementById("reauthAction").hidden'), true, 'a successful gated write clears the fresh sign-in action');
-    }
     return { output: dir, checks: signinBrowserChecks.length };
   } finally {
     try { await run('close'); } catch { /* an earlier failure matters more */ }
@@ -390,8 +313,7 @@ if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).
     const clearRateLimits = () => eachState(db => { if (has(db, 'rate_limits')) db.exec('DELETE FROM rate_limits'); });
     // A remembered session whose proof is old enough to need a fresh one. This
     // is the disposable test database only; the server's rule is untouched.
-    const ageSession = () => eachState(db => { if (has(db, 'sessions')) db.exec('UPDATE sessions SET authenticated_at=0 WHERE remembered=1'); });
-    await signinBrowserQA({ base, api, owner: { bearer: worker.owner }, clearRateLimits, ageSession });
+    await signinBrowserQA({ base, api, owner: { bearer: worker.owner }, clearRateLimits });
     console.log(`PASS: ${signinBrowserChecks.length} real-browser sign-in checks`);
   } catch (error) {
     console.error('FAILED:', redact(error.stack || error));

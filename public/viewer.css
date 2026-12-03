@@ -114,10 +114,6 @@ input[type=text], input[type=email], input[type=datetime-local], textarea {
 }
 .signin-action:hover { background: var(--wash); color: var(--ink); }
 .signin-action svg { flex: none; color: var(--muted); }
-/* A refused security change is a warning state, not a primary action. */
-.reauth-action { border-color: var(--accent-edge); background: var(--accent-wash); color: var(--accent-ink); }
-.reauth-action:hover { background: var(--accent-soft); color: var(--accent-ink); }
-.reauth-action svg { color: var(--accent-ink); }
 .primary-link {
   display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 16px;
   border-radius: 7px; background: var(--ink); color: var(--bar); font-size: 13px; font-weight: 600;

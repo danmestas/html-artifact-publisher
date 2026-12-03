@@ -241,13 +241,11 @@ test('selection commenting preserves active selection, posting disarms placement
   assert.match(guest, /Changes were not saved\./);
   assert.match(guest, /Switching comment identity clears your unsent draft\./);
 
-  // Library session checks do not sign users out on transient network errors, and reauth is escapable.
+  // Library session checks do not sign users out on transient network errors.
   const identityCheck = /async function checkLibraryIdentity\([\s\S]*?\n\}/.exec(library)?.[0];
   assert.ok(identityCheck, 'checkLibraryIdentity exists');
   assert.match(identityCheck, /response\.status === 401 \|\| response\.status === 403/);
   assert.doesNotMatch(identityCheck.slice(identityCheck.indexOf('catch')), /showLogin\(\)/);
-  assert.match(indexHtml, /id="reauth-cancel"/);
-  assert.match(library, /if \(step === 'reauth' && user\?\.email\) \$\('login-email'\)\.value = user\.email;/);
   assert.match(library, /'Resend link and code'/);
   assert.match(library, /err\.status === 503 \|\| err\.status === 400/);
 });

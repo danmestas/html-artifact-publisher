@@ -14,9 +14,13 @@ export interface Entry {
   expiresAt: number | null; tip: string; ownerId?: string; archived?: boolean; icon?: string;
   /** Set while the page is in the recycle bin: when it went in, and why. */
   binnedAt?: number | null; binReason?: string | null;
+  /** The last named use: a publish or update, a comment, or a named account opening it. */
+  lastUsedAt?: number | null;
+  /** The repository the page was published from, as owner/name. */
+  project?: string | null;
 }
 export type Account = { id: string; email: string; name: string; role: 'owner' | 'member'; status: 'active' | 'invited' | 'disabled'; created_at?: number | null; signed_in_at?: number | null };
-type Row = { id: string; slug: string | null; title: string; created_at: number; updated_at: number; expires_at: number | null; tip: string; owner_id: string | null; archived: number; icon: string; binned_at?: number | null; bin_reason?: string | null };
+type Row = { id: string; slug: string | null; title: string; created_at: number; updated_at: number; expires_at: number | null; tip: string; owner_id: string | null; archived: number; icon: string; binned_at?: number | null; bin_reason?: string | null; last_used_at?: number | null; project?: string | null };
 const now = () => Math.floor(Date.now() / 1000);
 /** How long a sign-in link works, in seconds. The mail and the sign-in page state the same figure. */
 export const LOGIN_TTL = 3600;
@@ -122,6 +126,13 @@ export class Registry extends DurableObject<Env> {
     // The recycle bin, projected from the Repo with the expiration revision.
     if (!cols.some(c => c.name === 'binned_at')) sql.exec('ALTER TABLE artifacts ADD COLUMN binned_at INTEGER');
     if (!cols.some(c => c.name === 'bin_reason')) sql.exec('ALTER TABLE artifacts ADD COLUMN bin_reason TEXT');
+    // Lifecycle signals. Rows from before them count as last used when last updated.
+    if (!cols.some(c => c.name === 'last_used_at')) {
+      sql.exec('ALTER TABLE artifacts ADD COLUMN last_used_at INTEGER');
+      sql.exec('UPDATE artifacts SET last_used_at = updated_at');
+    }
+    if (!cols.some(c => c.name === 'project')) sql.exec('ALTER TABLE artifacts ADD COLUMN project TEXT');
+    sql.exec('CREATE INDEX IF NOT EXISTS artifacts_project ON artifacts(project,updated_at)');
     sql.exec(`CREATE INDEX IF NOT EXISTS artifacts_name_order ON artifacts(title COLLATE NOCASE,id);
       CREATE INDEX IF NOT EXISTS artifacts_library_order ON artifacts(updated_at DESC,id DESC);
       CREATE INDEX IF NOT EXISTS artifacts_owner ON artifacts(owner_id,archived,updated_at DESC,id DESC);
@@ -264,7 +275,7 @@ export class Registry extends DurableObject<Env> {
       // keeps its row: restoring it later reaches it by id.
       sql.exec('UPDATE artifacts SET slug = NULL WHERE slug = ?', e.slug);
     }
-    sql.exec('INSERT INTO artifacts (id,slug,title,created_at,updated_at,expires_at,tip,owner_id,icon,search_title) VALUES (?,?,?,?,?,?,?,?,?,?)', e.id,e.slug,e.title,e.createdAt,e.updatedAt,e.expiresAt,e.tip,e.ownerId ?? 'instance-owner',e.icon ?? 'document',normalizeSearchText(e.title));
+    sql.exec('INSERT INTO artifacts (id,slug,title,created_at,updated_at,expires_at,tip,owner_id,icon,search_title,last_used_at,project) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', e.id,e.slug,e.title,e.createdAt,e.updatedAt,e.expiresAt,e.tip,e.ownerId ?? 'instance-owner',e.icon ?? 'document',normalizeSearchText(e.title),e.createdAt,e.project ?? null);
     return true;
   }
   async resolve(key: string): Promise<string | null> {
@@ -274,8 +285,10 @@ export class Registry extends DurableObject<Env> {
     const r = this.ctx.storage.sql.exec<Row>('SELECT * FROM artifacts WHERE id = ?', id).toArray()[0];
     return r ? toEntry(r) : null;
   }
-  async touch(id: string, tip?: string, title?: string, icon?: string | null): Promise<void> {
-    this.ctx.storage.sql.exec('UPDATE artifacts SET tip = COALESCE(?,tip), updated_at = ?, title = COALESCE(?,title), icon = COALESCE(?,icon), search_title=COALESCE(?,search_title) WHERE id = ?',tip ?? null,now(),title ?? null,icon === null ? 'document' : icon ?? null,title === undefined ? null : normalizeSearchText(title),id);
+  async touch(id: string, tip?: string, title?: string, icon?: string | null, project?: string | null): Promise<void> {
+    // A page keeps the project it was first published from; an update only fills one in.
+    if (project) this.ctx.storage.sql.exec('UPDATE artifacts SET project = ? WHERE id = ? AND project IS NULL',project,id);
+    this.ctx.storage.sql.exec('UPDATE artifacts SET tip = COALESCE(?,tip), updated_at = ?, last_used_at = ?, title = COALESCE(?,title), icon = COALESCE(?,icon), search_title=COALESCE(?,search_title) WHERE id = ?',tip ?? null,now(),now(),title ?? null,icon === null ? 'document' : icon ?? null,title === undefined ? null : normalizeSearchText(title),id);
   }
   /**
    * Delete an artifact's listing, and the R2 objects no other artifact points
@@ -783,6 +796,11 @@ export class Registry extends DurableObject<Env> {
     // projected meanwhile must not be hidden again.
     this.ctx.storage.sql.exec('UPDATE artifacts SET binned_at=?, bin_reason=? WHERE id=? AND binned_at IS NULL AND expiration_revision < ?',now(),reason,id,revision);
   }
+  /** Record a named use, at most once a day, so reads cost no write most of the time. */
+  async used(id: string): Promise<void> {
+    const t = now();
+    this.ctx.storage.sql.exec('UPDATE artifacts SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)',t,id,t - 86400);
+  }
   async star(id: string, userId: string, starred: boolean): Promise<void> {
     this.ctx.storage.sql.exec(starred ? 'INSERT OR IGNORE INTO stars VALUES (?,?)' : 'DELETE FROM stars WHERE artifact_id=? AND user_id=?',id,userId);
   }
@@ -985,4 +1003,4 @@ export function parseExpiration(value: unknown, maxTtl: number, secondsNow: numb
   return { expiresAt };
 }
 
-function toEntry(r: Row): Entry { return { id:r.id,slug:r.slug,title:r.title,createdAt:r.created_at,updatedAt:r.updated_at,expiresAt:r.expires_at,tip:r.tip,ownerId:r.owner_id ?? 'instance-owner',archived:!!r.archived,icon:r.icon ?? 'document',binnedAt:r.binned_at ?? null,binReason:r.bin_reason ?? null }; }
+function toEntry(r: Row): Entry { return { id:r.id,slug:r.slug,title:r.title,createdAt:r.created_at,updatedAt:r.updated_at,expiresAt:r.expires_at,tip:r.tip,ownerId:r.owner_id ?? 'instance-owner',archived:!!r.archived,icon:r.icon ?? 'document',binnedAt:r.binned_at ?? null,binReason:r.bin_reason ?? null,lastUsedAt:r.last_used_at ?? null,project:r.project ?? null }; }

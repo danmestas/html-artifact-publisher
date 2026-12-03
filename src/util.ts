@@ -32,7 +32,8 @@ export function timingSafeEqual(a: string, b: string): boolean {
  * Returns defaultTtl when input is absent/invalid, null for "no expiry" (0).
  */
 export function clampTtl(ttlSeconds: unknown, defaultTtl: number, maxTtl: number): number | null {
-  if (typeof ttlSeconds !== 'number' || !Number.isFinite(ttlSeconds)) return defaultTtl;
+  // An omitted lifespan takes the instance default; 0 there means keep.
+  if (typeof ttlSeconds !== 'number' || !Number.isFinite(ttlSeconds)) return defaultTtl > 0 ? defaultTtl : null;
   const v = Math.min(Math.max(Math.floor(ttlSeconds), 0), maxTtl);
   return v === 0 ? null : v;
 }

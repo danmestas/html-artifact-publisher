@@ -147,7 +147,7 @@ test('llms.txt describes publishing accurately and links setup, source and skill
   assert.match(text, /update <edit-url>|update "\$EDIT_URL"|publish-html\.mjs update/i);
   assert.match(text, /read link cannot update/i);
   assert.match(text, /--ttl[^\n]*never/);
-  assert.match(text, /default[^\n]*7d/i);
+  assert.match(text, /omitted `--ttl` keeps the artifact/i);
   assert.match(text, /read link/i);
   assert.match(text, /comment link/i);
   assert.match(text, /edit link/i);
@@ -482,7 +482,7 @@ test('the publisher skill is the canonical, complete lifespan policy', () => {
   assert.match(skill, /--ttl never/i, 'shared or durable work uses never');
   assert.match(skill, /review link is not planned sharing/i, 'a single review recipient is not sharing');
   assert.match(skill, /never silently guess[^.]{0,80}lifetime/i, 'refuses to guess a finite lifetime');
-  assert.match(skill, /7d default[^.]{0,80}compatibility/i, 'labels the omitted-flag default as compatibility');
+  assert.match(skill, /omitted `--ttl` keeps the artifact/i, 'an omitted flag keeps the artifact');
   assert.match(skill, /expiresAt[^.]{0,120}time zone/i, 'temporary links report a deadline with its time zone');
   assert.match(skill, /Reaching that deadline moves[^.]{0,60}recycle bin/i, 'reaching expiry moves the artifact to the recycle bin');
   assert.match(skill, /Clearing the deadline[^.]{0,40}keeps the artifact/i, 'clearing a deadline preserves the artifact');
@@ -533,13 +533,13 @@ test('executable create examples always name --ttl, and update never does', () =
   assert.doesNotMatch(publishing, /publish-html\.mjs update[^\n]*--ttl/, 'update never takes --ttl');
 });
 
-test('CLI help treats the 7d default as compatibility, not an agent recommendation', async () => {
+test('CLI help says an omitted --ttl keeps the artifact and still asks for the flag', async () => {
   const { spawnSync } = await import('node:child_process');
   const cli = new URL('../scripts/publish-html.mjs', import.meta.url).pathname;
   const run = spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8' });
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /--ttl[^\n]*never/i);
-  assert.match(run.stdout, /(default: 7d|7d)[\s\S]{0,60}compatib/i, 'help labels 7d as compatibility');
+  assert.match(run.stdout, /omitted, the artifact is kept/i, 'help says omitted means kept');
   assert.match(run.stdout, /pass --ttl[\s\S]{0,80}(every|each)[\s\S]{0,40}(publish|create)/i, 'help tells agents to pass it explicitly');
 });
 

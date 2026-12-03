@@ -543,7 +543,12 @@ interface CreateBody {
   user?: string;
   files?: Record<string, string>;
   cleanLink?: boolean;
+  project?: string | null;
 }
+
+/** A project names the repository a page came from (owner/name); anything else is refused. */
+const validProject = (p: unknown): p is string | null | undefined => p == null || (typeof p === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(p) && !p.includes('..'));
+const PROJECT_ERROR = 'project must be 1-200 characters: letters, digits, dot, underscore, slash and hyphen';
 
 async function handleCreate(req: Request, env: Env): Promise<Response> {
   const actor = await identity(req, env);
@@ -556,6 +561,7 @@ async function handleCreate(req: Request, env: Env): Promise<Response> {
     return json({ error: 'slug must be 1-64 chars: lowercase letters, digits, hyphens' }, 400);
   }
   if (!validIcon(b.icon)) return json({ error: `icon must be null or one of: ${ICON_NAMES.join(', ')}` }, 400);
+  if (!validProject(b.project)) return json({ error: PROJECT_ERROR }, 400);
   const pointers = pointersIn(b.files);
   const shas = Object.values(pointers).map(p => p.sha256);
   const missing = await missingBlobs(env, pointers, await registry(env).allowedBlobs('', [principal(actor)], shas));
@@ -569,7 +575,7 @@ async function handleCreate(req: Request, env: Env): Promise<Response> {
   const writeToken = genToken();
   const cleanToken = b.cleanLink === true ? genToken() : '';
 
-  if (!(await registry(env).add({ id, slug: b.slug ?? null, title, createdAt: now, updatedAt: now, expiresAt, tip: '', ownerId: actor.user?.id ?? 'instance-owner', icon: b.icon ?? 'document' }))) {
+  if (!(await registry(env).add({ id, slug: b.slug ?? null, title, createdAt: now, updatedAt: now, expiresAt, tip: '', ownerId: actor.user?.id ?? 'instance-owner', icon: b.icon ?? 'document', project: b.project ?? null }))) {
     return json({ error: 'Slug already in use' }, 409);
   }
   // The Repo indexes only blobs already authorized for this artifact. Retain
@@ -625,9 +631,29 @@ interface UpdateBody {
   user?: string;
   title?: string;
   files?: Record<string, string>;
+  project?: string | null;
 }
 
+/**
+ * Every successful change made with comment or edit authority, or by a
+ * signed-in account, is a use of the page: an update, a comment, saved page
+ * data, an attachment, a rename. Read-link guests' comments are not, so an
+ * anonymous reader cannot keep a page from going quiet.
+ */
 async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id: string, rest: string): Promise<Response> {
+  const response = await artifactRequest(req, env, ctx, id, rest);
+  // A delete is not work on the page: it is going to the recycle bin.
+  if (!['GET', 'HEAD', 'OPTIONS', 'DELETE'].includes(req.method) && response.ok) {
+    ctx.waitUntil((async () => {
+      const actor = await identity(req, env);
+      const role = actor.user ? 'account' : await repo(env, id).role(await artifactCaller(req, env, id));
+      if (role === 'account' || role === 'comment' || role === 'write') await registry(env).used(id);
+    })().catch(() => { /* A missed stamp is recorded by the page's next use. */ }));
+  }
+  return response;
+}
+
+async function artifactRequest(req: Request, env: Env, ctx: ExecutionContext, id: string, rest: string): Promise<Response> {
   const who = await artifactCaller(req, env, id);
   const actor = await identity(req, env);
   const entry = await registry(env).get(id);
@@ -656,6 +682,8 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
       }
       const r = (await stub.op(who, { op: 'info' })) as FossilReply<Record<string, unknown>>;
       if (!r.ok) return reply(r);
+      // A named account opening the page is a use; anonymous link holders are not.
+      if (actor.user) ctx.waitUntil(registry(env).used(id));
       const [meta, readToken, commentToken, cleanToken, flag] = await Promise.all([
         stub.info(),
         // Only a Registry-authorized manager may retrieve the reusable read
@@ -682,6 +710,7 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
       if (b.title !== undefined && actor.user && !canManage) return json({ error: 'Artifact owner required to rename' }, 403);
       if ((await stub.role(who)) !== 'write') return reply(await stub.op(who, { op: 'commit' }));
       if (!validIcon(b.icon)) return json({ error: `icon must be null or one of: ${ICON_NAMES.join(', ')}` }, 400);
+      if (!validProject(b.project)) return json({ error: PROJECT_ERROR }, 400);
       const pointers = pointersIn(b.files);
       // Record the references before checking R2, so no other artifact's deletion removes these blobs mid-commit.
       // Blobs being deleted are not referenced, and so count as missing.
@@ -700,7 +729,7 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
       }
       if (!r.ok || !r.result) return reply(r);
       if (title) await stub.rename(title);
-      await registry(env).touch(id, r.result.tip, title, b.icon);
+      await registry(env).touch(id, r.result.tip, title, b.icon, b.project ?? null);
       if (actor.legacy || actor.user) await registry(env).consumeUploads(principal(actor), allowed);
       wakeOnHeader(env, ctx, req, id, r.result.tip, user);
       return json(r.result);
@@ -957,6 +986,8 @@ async function handleSync(req: Request, env: Env, ctx: ExecutionContext, id: str
   // Anything that failed was rolled back; tell the client so it stops.
   if (!r.ok || !r.result) return errorReply(r.error ?? 'sync failed');
   for (const t of r.result.tickets ?? []) wakeOnTicket(env, ctx, id, t.ticket, t.change, t.author, t.kind);
+  // A push that stored something is work on the page; clones and pulls are not.
+  if (r.result.stored) ctx.waitUntil(registry(env).used(id));
   return new Response(b64decode(r.result.data), { headers: { 'Content-Type': 'application/x-fossil', 'Cache-Control': 'no-store' } });
 }
 

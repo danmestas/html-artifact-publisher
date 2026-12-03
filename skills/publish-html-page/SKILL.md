@@ -39,9 +39,11 @@ relative `.woff2` files with `@font-face`; see **artifact-design**, Typography.
 ## Choose the lifespan before you create
 
 Decide the artifact's lifespan explicitly before you create it, and pass `--ttl`
-on every publish. The CLI's 7d default (seven days) exists only for older callers
-that omit the flag; it is compatibility, not a recommended agent choice, and an
-omitted `--ttl` is not a decision you made.
+on every publish. An omitted `--ttl` keeps the artifact, the same as `never`,
+but it is not a decision you made: name the lifespan anyway. The CLI also
+records the page's project from the folder's git origin (override with
+`--project owner/name`), which the publisher uses to tell quiet pages from live
+ones.
 
 - **Transient work — a scratch draft, a short-lived proposal, a one-off signoff
   from one person — use `--ttl 24h`** (or an explicit duration the user asked
@@ -145,7 +147,7 @@ node scripts/publish-html.mjs expire <artifact-url> <ttl|never>
 
   --title <text>     Human-readable title (default: filename)
   --icon <name>      Trusted topic icon (see the accepted names below)
-  --ttl <duration>   1h | 6h | 24h | 7d | 30d | never  (default when omitted: 7d, compatibility; pass it every time)
+  --ttl <duration>   1h | 6h | 24h | 7d | 30d | never  (omitted: kept, like never; pass it every time)
   --slug <slug>      Optional vanity slug
   --message <text>   Check-in comment (default: "Publish <name>" / "Update <name>")
   --notes <file>     Ship the file as NOTES.md beside index.html; update without it keeps the old one

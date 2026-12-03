@@ -140,8 +140,8 @@ not planned sharing — or an explicit duration the user asked for. Use `--ttl
 never` for anything meant to circulate onward, serve as team reference, go to a
 customer or remain durable, even if it is reviewed first. Match any other real
 temporary window deliberately; never silently guess a finite lifetime for
-something meant to be shared. The 7d default applies only when `--ttl` is
-omitted, for compatibility; it is not a recommended choice.
+something meant to be shared. An omitted `--ttl` keeps the artifact, the same
+as `never`.
 
 For a temporary link, report the verified `expiresAt` with its time zone. While
 the artifact still has a deadline, reaching it moves the artifact to the recycle
@@ -185,7 +185,7 @@ an API/upload redirect. Explicit read/comment links do not fall back to account
 credentials. Owners get a verified read link; a named editor without a read token gets
 a plain sign-in-required address with linkVerified:false, not a new anonymous grant.
 
-An omitted `--ttl` falls back to the default of 7d (7 days) for compatibility;
+An omitted `--ttl` keeps the artifact (the default is never);
 name `--ttl` on every create. `--ttl never` keeps the artifact until it is deleted.
 
 `expire <artifact-url> <ttl|never>` changes an existing artifact's deadline only: the

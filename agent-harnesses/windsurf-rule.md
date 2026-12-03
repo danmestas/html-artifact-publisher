@@ -15,7 +15,7 @@ If either variable is absent, tell the user what to set and stop. Do not attempt
 
 ## Choose the lifespan first
 
-Decide the artifact's lifespan before you create it, and pass `--ttl` on every publish: `24h` for transient work such as a draft, a short-lived proposal or a one-off signoff from one person, and `never` for anything meant to circulate onward, be referenced as team reference, go to a customer or remain durable. An omitted `--ttl` defaults to `7d` for compatibility, not as a recommendation. Reaching a deadline moves the artifact to a 30-day recycle bin, then deletes it; clearing the deadline with `expire` keeps the artifact. See `skills/publish-html-page/SKILL.md` for the full policy.
+Decide the artifact's lifespan before you create it, and pass `--ttl` on every publish: `24h` for transient work such as a draft, a short-lived proposal or a one-off signoff from one person, and `never` for anything meant to circulate onward, be referenced as team reference, go to a customer or remain durable. An omitted `--ttl` keeps the artifact, the same as `never`. Reaching a deadline moves the artifact to a 30-day recycle bin, then deletes it; clearing the deadline with `expire` keeps the artifact. See `skills/publish-html-page/SKILL.md` for the full policy.
 
 ## Steps
 
@@ -52,7 +52,7 @@ It needs the edit link; a read link fails. Exit code 3 means a version conflict 
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--title <text>` | Human-readable title | filename |
-| `--ttl <duration>` | `1h`, `6h`, `24h`, `7d`, `30d`, `never`; choose one on every create | `7d` when omitted (compatibility) |
+| `--ttl <duration>` | `1h`, `6h`, `24h`, `7d`, `30d`, `never`; choose one on every create | kept (`never`) when omitted |
 | `--slug <slug>` | Vanity slug `[a-z0-9-]{1,64}` | — |
 | `--message <text>` | Check-in comment | `Publish <name>` / `Update <name>` |
 | `--delete-local` | Delete local file after confirmed upload | off |

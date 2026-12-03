@@ -68,7 +68,7 @@ test('updates, comments and named opens record use; anonymous reads do not', asy
   assert.ok(await usedAt() > old, 'a signed-in account opening it is');
 
   age();
-  const posted = await call(`/api/artifacts/${a.id}/tickets`, { method: 'POST', auth: `Token ${comment}`, body: { fields: { title: 'Looks good' } } });
+  const posted = await call(`/api/artifacts/${a.id}/tickets`, { method: 'POST', auth: `Token ${comment}`, body: { text: 'Looks good' } });
   assert.ok(posted.status < 300, await posted.text());
   await new Promise(r => setTimeout(r, 300));
   assert.ok(await usedAt() > old, 'a comment through the comment link is');

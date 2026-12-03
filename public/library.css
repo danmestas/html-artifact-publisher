@@ -93,6 +93,11 @@ nav{display:grid;gap:2px}
 .account-menu .tiny{padding:2px 8px 4px}
 .account-menu label{margin:4px 8px;color:var(--muted);font-weight:400}
 .account-menu select{margin-bottom:6px}
+.account-name-form{display:grid;gap:4px;margin-bottom:6px}
+.account-name-form{padding-inline:8px}
+.account-name-form label{margin:4px 0}
+.account-name-form input{width:100%}
+.account-menu .account-name-form button{justify-self:start;min-height:36px;border-color:var(--line)}
 .account-menu button{border-color:transparent;background:transparent;text-align:left;padding-inline:12px;min-height:44px}
 .account-menu button:hover:not(:disabled){background:var(--wash);border-color:transparent}
 .mobile-nav{display:none}

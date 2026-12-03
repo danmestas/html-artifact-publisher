@@ -179,6 +179,14 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
   if (!/^\/api\/(session$|auth\/|library$|search$|admin\/|people(?:\/|$)|invitations$|credentials(?:\/|$)|bin(?:\/[^/]+(?:\/restore)?)?$|artifacts\/[^/]+\/(sharing|manage|star|expiration-state)$)/.test(path)) return null;
   const r = registry(env); const actor = await identity(req,env);
   if (path==='/api/session' && method==='GET') return json({ user:actor.user ? publicUser(actor.user) : null });
+  if (path==='/api/session' && method==='PATCH') {
+    if (!actor.user) return error('Sign in required',401);
+    const b = await smallBody(req); const name = typeof b?.name==='string' ? b.name.trim() : '';
+    // Shared-page summaries hide anything that looks like an address, so refuse one here.
+    if (!name || name.length>100 || /[\u0000-\u001f\u007f@:/]/.test(name)) return error('Name required: 1–100 characters, without @, : or /');
+    await r.rename(actor.user.id,name);
+    return json({ user:publicUser({ ...actor.user, name }) });
+  }
   if (path==='/api/search') {
     if (method!=='GET') return error('Method not allowed',405);
     const authorization = req.headers.get('Authorization') ?? '';

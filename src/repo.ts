@@ -16,6 +16,7 @@ import type { DiscussionContext, DiscussionQuery } from './discussion';
 import { htmlSearchDocument, searchChunks, SEARCH_LIMITS, type SearchChunk, type SearchStatus } from './search';
 import { externalRef } from './blobs';
 import { SearchSource } from './search-source';
+import { binSeconds } from './registry';
 import { b64decode } from './util';
 
 /** Resolved by the Worker from independent session/guest credentials, never request JSON. */
@@ -147,12 +148,13 @@ export class Repo extends DurableObject<Env> {
 
   private meta(): (Meta & { readHash: string; writeHash: string; commentHash: string; cleanHash: string }) | null {
     const rows = this.ctx.storage.sql
-      .exec<{ id: string; title: string; created_at: number; expires_at: number | null; read_hash: string; write_hash: string; comment_hash: string; clean_hash: string }>(
+      .exec<{ id: string; title: string; created_at: number; expires_at: number | null; binned_at: number | null; read_hash: string; write_hash: string; comment_hash: string; clean_hash: string }>(
         `SELECT * FROM _artifact LIMIT 1`,
       )
       .toArray();
     const r = rows[0];
-    if (!r || (r.expires_at != null && r.expires_at <= Date.now() / 1000)) return null;
+    // A page in the recycle bin answers no link until its owner restores it.
+    if (!r || r.binned_at != null || (r.expires_at != null && r.expires_at <= Date.now() / 1000)) return null;
     return {
       id: r.id, title: r.title, createdAt: r.created_at, expiresAt: r.expires_at,
       readHash: r.read_hash, writeHash: r.write_hash, commentHash: r.comment_hash, cleanHash: r.clean_hash ?? '',
@@ -186,6 +188,10 @@ export class Repo extends DurableObject<Env> {
     if (!artifactCols.includes('pending_title')) sql.exec(`ALTER TABLE _artifact ADD COLUMN pending_title TEXT`);
     if (!artifactCols.includes('search_revision')) sql.exec(`ALTER TABLE _artifact ADD COLUMN search_revision INTEGER NOT NULL DEFAULT 0`);
     if (!artifactCols.includes('search_pending')) sql.exec(`ALTER TABLE _artifact ADD COLUMN search_pending INTEGER NOT NULL DEFAULT 0`);
+    // When the page went to the recycle bin, and why ('deleted' or 'expired').
+    // Bin and restore are lifecycle intents projected with the expiration revision.
+    if (!artifactCols.includes('binned_at')) sql.exec(`ALTER TABLE _artifact ADD COLUMN binned_at INTEGER`);
+    if (!artifactCols.includes('bin_reason')) sql.exec(`ALTER TABLE _artifact ADD COLUMN bin_reason TEXT`);
     this.tableReady = true;
   }
 
@@ -958,8 +964,8 @@ export class Repo extends DurableObject<Env> {
     const now = Math.floor(Date.now() / 1000);
     const revision = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const row = sql.exec<{ expiration_revision: number; expires_at: number | null }>(`SELECT expiration_revision, expires_at FROM _artifact LIMIT 1`).toArray()[0];
-      if (!row) return null;
+      const row = sql.exec<{ expiration_revision: number; expires_at: number | null; binned_at: number | null }>(`SELECT expiration_revision, expires_at, binned_at FROM _artifact LIMIT 1`).toArray()[0];
+      if (!row || row.binned_at != null) return null;
       // A request authorized before the deadline can arrive after it, ahead of
       // the alarm that destroys this repository. Writing then would revive an
       // expired artifact, so the row is checked for expiry in the same
@@ -1008,8 +1014,8 @@ export class Repo extends DurableObject<Env> {
    */
   private async project(revision: number): Promise<boolean> {
     const row = this.ctx.storage.sql
-      .exec<{ id: string; expires_at: number | null; pending_actor: string | null; pending_title: string | null }>(
-        `SELECT id, expires_at, pending_actor, pending_title FROM _artifact LIMIT 1`,
+      .exec<{ id: string; expires_at: number | null; binned_at: number | null; bin_reason: string | null; pending_actor: string | null; pending_title: string | null }>(
+        `SELECT id, expires_at, binned_at, bin_reason, pending_actor, pending_title FROM _artifact LIMIT 1`,
       ).toArray()[0];
     if (!row) return false;
     // Test-only: widen the window between reading this intent and projecting
@@ -1023,6 +1029,7 @@ export class Repo extends DurableObject<Env> {
     try {
       outcome = await this.env.REGISTRY.getByName('registry').projectExpiration({
         id: row.id, expiresAt: row.expires_at, revision, actor: row.pending_actor ?? '', title: row.pending_title,
+        binnedAt: row.binned_at, binReason: row.bin_reason,
       });
     } catch {
       // The Registry could not be reached: the intent stays pending here and
@@ -1060,13 +1067,66 @@ export class Repo extends DurableObject<Env> {
   private async scheduleAlarm(): Promise<void> {
     this.ensureTable();
     const row = this.ctx.storage.sql
-      .exec<{ expires_at: number | null }>(`SELECT expires_at FROM _artifact LIMIT 1`).toArray()[0];
+      .exec<{ expires_at: number | null; binned_at: number | null }>(`SELECT expires_at, binned_at FROM _artifact LIMIT 1`).toArray()[0];
     if (!row) { await this.ctx.storage.deleteAlarm(); return; }
     const times: number[] = [];
-    if (row.expires_at != null) times.push(row.expires_at * 1000);
+    if (row.binned_at != null) times.push((row.binned_at + this.binSeconds()) * 1000);
+    else if (row.expires_at != null) times.push(row.expires_at * 1000);
     if (this.pending() || this.searchPending()) times.push(Date.now() + this.retryMs());
     if (!times.length) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(Math.min(...times));
+  }
+
+  /** How long a page stays in the recycle bin before it is purged (seconds). */
+  private binSeconds(): number { return binSeconds(this.env); }
+
+  /**
+   * Move the page to the recycle bin: every link closes at once, its storage
+   * stays, and the alarm purges it after binSeconds unless the owner restores
+   * it first. Recorded as a new lifecycle revision and projected to the
+   * Registry like an expiration, so a lost projection is retried by the alarm.
+   * Returns false when there is no page, or it is already in the bin.
+   */
+  async bin(reason: 'deleted' | 'expired', actor: string, title: string | null): Promise<boolean> {
+    this.ensureTable();
+    const now = Math.floor(Date.now() / 1000);
+    const revision = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const row = sql.exec<{ expiration_revision: number; binned_at: number | null }>(`SELECT expiration_revision, binned_at FROM _artifact LIMIT 1`).toArray()[0];
+      if (!row || row.binned_at != null) return null;
+      sql.exec(`UPDATE _artifact SET binned_at = ?, bin_reason = ?, expiration_revision = expiration_revision + 1, pending_actor = ?, pending_title = COALESCE(?, title)`,
+        now, reason, actor, title);
+      return row.expiration_revision + 1;
+    });
+    if (revision == null) return false;
+    await this.scheduleAlarm();
+    await this.project(revision);
+    await this.scheduleAlarm();
+    return true;
+  }
+
+  /**
+   * Take the page out of the recycle bin with its links, history and threads
+   * as they were. A deadline that passed while it was in the bin is cleared,
+   * so a restored page stays until someone deletes it.
+   */
+  async restore(actor: string, title: string | null): Promise<boolean> {
+    this.ensureTable();
+    const now = Math.floor(Date.now() / 1000);
+    const revision = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const row = sql.exec<{ expiration_revision: number; binned_at: number | null }>(`SELECT expiration_revision, binned_at FROM _artifact LIMIT 1`).toArray()[0];
+      if (!row || row.binned_at == null) return null;
+      sql.exec(`UPDATE _artifact SET binned_at = NULL, bin_reason = NULL,
+        expires_at = CASE WHEN expires_at IS NOT NULL AND expires_at <= ? THEN NULL ELSE expires_at END,
+        expiration_revision = expiration_revision + 1, pending_actor = ?, pending_title = COALESCE(?, title)`, now, actor, title);
+      return row.expiration_revision + 1;
+    });
+    if (revision == null) return false;
+    await this.scheduleAlarm();
+    await this.project(revision);
+    await this.scheduleAlarm();
+    return true;
   }
 
   async destroy(): Promise<void> {
@@ -1091,27 +1151,32 @@ export class Repo extends DurableObject<Env> {
     if (env.TEST_EXPIRATION_ALARM_HOLD_MS) await new Promise(resolve => setTimeout(resolve, Number(env.TEST_EXPIRATION_ALARM_HOLD_MS)));
     this.ensureTable();
     let row = this.ctx.storage.sql
-      .exec<{ id: string; title: string; expires_at: number | null; expiration_revision: number; projected_revision: number }>(
-        `SELECT id, title, expires_at, expiration_revision, projected_revision FROM _artifact LIMIT 1`,
+      .exec<{ id: string; title: string; expires_at: number | null; binned_at: number | null; expiration_revision: number; projected_revision: number }>(
+        `SELECT id, title, expires_at, binned_at, expiration_revision, projected_revision FROM _artifact LIMIT 1`,
       ).toArray()[0];
     if (!row) { await this.ctx.storage.deleteAlarm(); return; }
     if (row.projected_revision < row.expiration_revision) {
       await this.project(row.expiration_revision);
       row = this.ctx.storage.sql
-        .exec<{ id: string; title: string; expires_at: number | null; expiration_revision: number; projected_revision: number }>(
-          `SELECT id, title, expires_at, expiration_revision, projected_revision FROM _artifact LIMIT 1`,
+        .exec<{ id: string; title: string; expires_at: number | null; binned_at: number | null; expiration_revision: number; projected_revision: number }>(
+          `SELECT id, title, expires_at, binned_at, expiration_revision, projected_revision FROM _artifact LIMIT 1`,
         ).toArray()[0];
       if (!row) { await this.ctx.storage.deleteAlarm(); return; }
     }
-    const deadline = row.expires_at != null ? row.expires_at * 1000 : null;
-    if (deadline != null && deadline <= Date.now()) {
-      // Remove the library row before this object's storage: the call is
-      // idempotent, and a failure leaves the alarm retryable rather than the
+    if (row.binned_at != null && (row.binned_at + this.binSeconds()) * 1000 <= Date.now()) {
+      // Purge: remove the library row before this object's storage. The call
+      // is idempotent, and a failure leaves the alarm retryable rather than the
       // library pointing at an artifact whose repository is gone. The removal
-      // records the expiry itself, in the same transaction and only while the
-      // row is still there, so a retried alarm adds no second event.
-      await this.env.REGISTRY.getByName('registry').remove(row.id, { reason: 'expired', expiresAt: row.expires_at, title: row.title });
+      // records the purge in the same transaction, only while the row is there.
+      await this.env.REGISTRY.getByName('registry').remove(row.id, { reason: 'purged', title: row.title });
       await this.destroy();
+      return;
+    }
+    const deadline = row.expires_at != null ? row.expires_at * 1000 : null;
+    if (row.binned_at == null && deadline != null && deadline <= Date.now()) {
+      // A deadline moves the page to the recycle bin; the purge comes later.
+      // The Registry records the expiry when it accepts the projection, once.
+      await this.bin('expired', '', row.title);
       return;
     }
     if (this.searchPending()) await this.contentChange(() => this.projectSearchIndex());

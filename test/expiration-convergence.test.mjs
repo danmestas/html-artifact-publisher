@@ -128,7 +128,8 @@ test('a failed projection does not outlive an artifact deleted meanwhile', async
   await withWorker({ TEST_EXPIRATION_FAULT: 'throw', TEST_EXPIRATION_RETRY_MS: '500' }, async (w, call) => {
     const a = await create(call, { title: 'Deleted' });
     assert.equal((await setExpiration(call, a, iso(seconds(3600)))).status, 202);
-    assert.equal((await call(`/api/artifacts/${a.id}`, { method: 'DELETE' })).status, 204);
+    // Deleted forever: a projection retry must not reinsert the removed row.
+    assert.equal((await call(`/api/artifacts/${a.id}?forever=1`, { method: 'DELETE' })).status, 204);
     await new Promise(r => setTimeout(r, 3000));
     assert.equal(await libraryEntry(call, a.id), undefined, 'the deleted artifact is not resurrected by a retry');
     assert.equal((await call(`/api/artifacts/${a.id}`)).status, 404);

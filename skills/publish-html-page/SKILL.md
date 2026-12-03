@@ -54,8 +54,10 @@ omitted `--ttl` is not a decision you made.
   to be shared.
 
 For a temporary link, report the verified deadline from `expiresAt` with its
-time zone. Reaching that deadline deletes the content and its history
-permanently, and that cleanup cannot be undone or restored. Clearing the
+time zone. Reaching that deadline moves the artifact to the recycle bin: every
+link closes at once, and 30 days later the content and its history are deleted
+for good. Until then its owner can bring it back unchanged with
+`restore <url-or-id>` (or from the library's Recycle bin). Clearing the
 deadline, by contrast, keeps the artifact: it does not delete anything.
 
 If a temporary artifact later needs to be shared, promote it instead of
@@ -137,7 +139,8 @@ node scripts/publish-html.mjs read <url> [--out <dir>]    # URL may end in @<che
 node scripts/publish-html.mjs history <url>
 node scripts/publish-html.mjs list
 node scripts/publish-html.mjs search <query> [--artifact <capability-url>] [--limit 25] [--cursor <cursor>] [--json]
-node scripts/publish-html.mjs delete <edit-url>
+node scripts/publish-html.mjs delete <edit-url> [--forever]   # to the recycle bin; --forever skips it
+node scripts/publish-html.mjs restore <url-or-id>            # out of the recycle bin (owner credential)
 node scripts/publish-html.mjs expire <artifact-url> <ttl|never>
 
   --title <text>     Human-readable title (default: filename)
@@ -202,7 +205,7 @@ expiration. `expire "$ARTIFACT_URL" never` clears the deadline; `6h` or `30d`
 sets it relative to now. This is a metadata-only change: no republish, new URL
 or content check-in. JSON reports `viewerUrl`, `expiresAt`, `linkVerified` and
 `expirationPending`; a pending projection is accepted and retried automatically.
-Expired artifacts cannot be revived.
+An expired artifact cannot be extended; restore it from the recycle bin within 30 days instead.
 
 ## Step-by-step
 

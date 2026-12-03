@@ -12,9 +12,11 @@ const PUBLICATION_COLUMNS = 'id, artifact_id AS artifactId, owner_id AS ownerId,
 export interface Entry {
   id: string; slug: string | null; title: string; createdAt: number; updatedAt: number;
   expiresAt: number | null; tip: string; ownerId?: string; archived?: boolean; icon?: string;
+  /** Set while the page is in the recycle bin: when it went in, and why. */
+  binnedAt?: number | null; binReason?: string | null;
 }
 export type Account = { id: string; email: string; name: string; role: 'owner' | 'member'; status: 'active' | 'invited' | 'disabled'; created_at?: number | null; signed_in_at?: number | null };
-type Row = { id: string; slug: string | null; title: string; created_at: number; updated_at: number; expires_at: number | null; tip: string; owner_id: string | null; archived: number; icon: string };
+type Row = { id: string; slug: string | null; title: string; created_at: number; updated_at: number; expires_at: number | null; tip: string; owner_id: string | null; archived: number; icon: string; binned_at?: number | null; bin_reason?: string | null };
 const now = () => Math.floor(Date.now() / 1000);
 /** How long a sign-in link works, in seconds. The mail and the sign-in page state the same figure. */
 export const LOGIN_TTL = 3600;
@@ -38,7 +40,15 @@ export function testHooks(env: Env): { pause: number; fault: string; staleMs: nu
     holdSeconds: v.TEST_UPLOAD_HOLD_MS ? Number(v.TEST_UPLOAD_HOLD_MS) / 1000 : UNUSED_UPLOAD_HOLD,
   };
 }
-const LIVE = '(expires_at IS NULL OR expires_at > ?)';
+/** Rows any link or listing may show: not in the recycle bin and not past their deadline. */
+const LIVE = '(binned_at IS NULL AND (expires_at IS NULL OR expires_at > ?))';
+/** LIVE for queries that alias artifacts as `a`. */
+const LIVE_A = LIVE.replace(/\b(binned_at|expires_at)\b/g, 'a.$1');
+
+/** How long a page stays in the recycle bin before it is purged (seconds). */
+export function binSeconds(env: Env): number {
+  return Number.parseInt((env as unknown as Record<string, string | undefined>).BIN_SECONDS || '', 10) || 30 * 86400;
+}
 
 /** How long an owner's or account's upload holds its bytes before it is used (seconds). */
 const UNUSED_UPLOAD_HOLD = 24 * 3600;
@@ -109,6 +119,9 @@ export class Registry extends DurableObject<Env> {
     // The newest expiration revision the Repo has projected here. A repeated
     // projection of the same revision is a no-op, and an older one is refused.
     if (!cols.some(c => c.name === 'expiration_revision')) sql.exec('ALTER TABLE artifacts ADD COLUMN expiration_revision INTEGER NOT NULL DEFAULT 0');
+    // The recycle bin, projected from the Repo with the expiration revision.
+    if (!cols.some(c => c.name === 'binned_at')) sql.exec('ALTER TABLE artifacts ADD COLUMN binned_at INTEGER');
+    if (!cols.some(c => c.name === 'bin_reason')) sql.exec('ALTER TABLE artifacts ADD COLUMN bin_reason TEXT');
     sql.exec(`CREATE INDEX IF NOT EXISTS artifacts_name_order ON artifacts(title COLLATE NOCASE,id);
       CREATE INDEX IF NOT EXISTS artifacts_library_order ON artifacts(updated_at DESC,id DESC);
       CREATE INDEX IF NOT EXISTS artifacts_owner ON artifacts(owner_id,archived,updated_at DESC,id DESC);
@@ -127,7 +140,7 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS search_backfill (artifact_id TEXT PRIMARY KEY,status TEXT NOT NULL);`);
   }
   async searchBackfillStatus() {
-    const rows = this.ctx.storage.sql.exec<{ status:string; n:number }>(`SELECT j.status,count(*) AS n FROM search_backfill j JOIN artifacts a ON a.id=j.artifact_id WHERE ${LIVE.replaceAll('expires_at','a.expires_at')} GROUP BY j.status`,now()).toArray();
+    const rows = this.ctx.storage.sql.exec<{ status:string; n:number }>(`SELECT j.status,count(*) AS n FROM search_backfill j JOIN artifacts a ON a.id=j.artifact_id WHERE ${LIVE_A} GROUP BY j.status`,now()).toArray();
     const processed = rows.find(r => r.status === 'done')?.n ?? 0;
     const remaining = rows.find(r => r.status === 'pending')?.n ?? 0;
     const failed = rows.find(r => r.status === 'error')?.n ?? 0;
@@ -141,7 +154,7 @@ export class Registry extends DurableObject<Env> {
     return status;
   }
   async alarm(): Promise<void> {
-    const rows = this.ctx.storage.sql.exec<{ id:string }>(`SELECT a.id FROM search_backfill j JOIN artifacts a ON a.id=j.artifact_id WHERE j.status='pending' AND ${LIVE.replaceAll('expires_at','a.expires_at')} ORDER BY a.id LIMIT 5`,now()).toArray();
+    const rows = this.ctx.storage.sql.exec<{ id:string }>(`SELECT a.id FROM search_backfill j JOIN artifacts a ON a.id=j.artifact_id WHERE j.status='pending' AND ${LIVE_A} ORDER BY a.id LIMIT 5`,now()).toArray();
     for (const { id } of rows) {
       let indexed = false;
       try { indexed = await this.env.REPO.getByName(id).indexSearch(); } catch { /* Retained error is resumable by the owner. */ }
@@ -247,7 +260,9 @@ export class Registry extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     if (e.slug != null) {
       if (sql.exec(`SELECT 1 FROM artifacts WHERE slug = ? AND ${LIVE}`, e.slug, now()).toArray().length) return false;
-      sql.exec('DELETE FROM artifacts WHERE slug = ?', e.slug);
+      // A page in the recycle bin, or past its deadline, gives up its slug and
+      // keeps its row: restoring it later reaches it by id.
+      sql.exec('UPDATE artifacts SET slug = NULL WHERE slug = ?', e.slug);
     }
     sql.exec('INSERT INTO artifacts (id,slug,title,created_at,updated_at,expires_at,tip,owner_id,icon,search_title) VALUES (?,?,?,?,?,?,?,?,?,?)', e.id,e.slug,e.title,e.createdAt,e.updatedAt,e.expiresAt,e.tip,e.ownerId ?? 'instance-owner',e.icon ?? 'document',normalizeSearchText(e.title));
     return true;
@@ -271,9 +286,14 @@ export class Registry extends DurableObject<Env> {
    * after a lost acknowledgement finds nothing and adds no second event. The
    * event keeps the title and the reason after the listing row is gone.
    */
-  async remove(id: string, context?: { reason?: 'expired'; expiresAt?: number | null; title?: string | null }): Promise<void> {
+  async remove(id: string, context?: { reason?: 'expired' | 'purged'; expiresAt?: number | null; title?: string | null }): Promise<void> {
     const orphans = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
+      if (context?.reason === 'purged') {
+        const row = sql.exec<{ title: string; bin_reason: string | null }>('SELECT title, bin_reason FROM artifacts WHERE id = ?',id).toArray()[0];
+        if (row) sql.exec('INSERT INTO activity (id,actor_id,action,artifact_id,artifact_title,created_at,target,details) VALUES (?,?,?,?,?,?,?,?)',
+          genId(),'system','purged',id,context.title ?? row.title,now(),null,JSON.stringify({ reason: row.bin_reason }));
+      }
       if (context?.reason === 'expired') {
         const row = sql.exec<{ title: string; expires_at: number | null }>('SELECT title, expires_at FROM artifacts WHERE id = ?',id).toArray()[0];
         if (row) {
@@ -564,7 +584,7 @@ export class Registry extends DurableObject<Env> {
   async artifactCounts(): Promise<Record<string, number>> {
     const rows = this.ctx.storage.sql.exec<{ ownerId: string; n: number }>(
       `SELECT COALESCE(owner_id,'instance-owner') AS ownerId, count(*) AS n FROM artifacts
-       WHERE expires_at IS NULL OR expires_at > ? GROUP BY COALESCE(owner_id,'instance-owner')`,now()).toArray();
+       WHERE ${LIVE} GROUP BY COALESCE(owner_id,'instance-owner')`,now()).toArray();
     return Object.fromEntries(rows.map(r => [r.ownerId,r.n]));
   }
   async invite(email: string, name: string): Promise<Account> {
@@ -702,7 +722,7 @@ export class Registry extends DurableObject<Env> {
    * (the artifact may have been deleted, which a projection must never
    * reinsert).
    */
-  async projectExpiration(input: { id: string; expiresAt: number | null; revision: number; actor: string; title: string | null }): Promise<'applied' | 'stale' | 'missing'> {
+  async projectExpiration(input: { id: string; expiresAt: number | null; revision: number; actor: string; title: string | null; binnedAt?: number | null; binReason?: string | null }): Promise<'applied' | 'stale' | 'missing'> {
     // Test-only: make the projection fail so convergence through the Repo's
     // retry alarm can be observed. 'throw' fails every call; 'fail-once' fails
     // the first after the flag was set, then lets the retry through. Unset in
@@ -719,14 +739,27 @@ export class Registry extends DurableObject<Env> {
     if (dropAck) await this.ctx.storage.put('expiration-ack-dropped', true);
     const outcome = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const row = sql.exec<{ expiration_revision: number }>('SELECT expiration_revision FROM artifacts WHERE id=?',input.id).toArray()[0];
+      const row = sql.exec<{ expiration_revision: number; binned_at: number | null; expires_at: number | null }>('SELECT expiration_revision, binned_at, expires_at FROM artifacts WHERE id=?',input.id).toArray()[0];
       if (!row) return 'missing';
       // Equal means an earlier attempt committed here but its reply was lost:
       // acknowledge it again without touching the row or auditing twice. Only
       // a strictly older revision is stale.
       if (input.revision < row.expiration_revision) return 'stale';
       if (input.revision === row.expiration_revision) return 'applied';
-      sql.exec('UPDATE artifacts SET expires_at=?, expiration_revision=? WHERE id=?',input.expiresAt,input.revision,input.id);
+      const binnedAt = input.binnedAt ?? null;
+      sql.exec('UPDATE artifacts SET expires_at=?, expiration_revision=?, binned_at=?, bin_reason=? WHERE id=?',input.expiresAt,input.revision,binnedAt,binnedAt == null ? null : input.binReason ?? null,input.id);
+      const audit = (actor: string, action: string, details: Record<string, unknown>) => sql.exec('INSERT INTO activity (id,actor_id,action,artifact_id,artifact_title,created_at,target,details) VALUES (?,?,?,?,?,?,?,?)',
+        genId(),actor,action,input.id,input.title,now(),null,JSON.stringify(details));
+      // A move into or out of the recycle bin is audited as that, once, with
+      // this acceptance. A delete is audited by the request that made it.
+      if (row.binned_at == null && binnedAt != null) {
+        if (input.binReason === 'expired') audit('system','expired',{ reason:'expired', expiresAt: isoOrNull(row.expires_at) });
+        return 'applied';
+      }
+      if (row.binned_at != null && binnedAt == null) {
+        audit(input.actor || 'system','bin_restore',{ expiresAt: isoOrNull(input.expiresAt) });
+        return 'applied';
+      }
       // Clearing an expiration also cancels any old deadline the library still
       // filters on; the row write above does that, and the audit says so once.
       // The structured deadline tells null (never expires) apart from an entry
@@ -744,15 +777,19 @@ export class Registry extends DurableObject<Env> {
   async library(user: Account | null, opts: { admin: boolean; view: string; q: string; ownerId: string; status: string; cursor: string; limit: number; page?: number; sort?: 'recent' | 'name' | 'expiry' | 'relevance'; expiry?: 'all' | 'soon'; artifactId?:string; artifactPermission?:'read' | 'comment' | 'write'; includeSharingSummary?:boolean }) {
     const principalId = user?.id ?? '';
     const instance = !user && !opts.artifactId;
-    const clauses = [`${LIVE.replaceAll('expires_at','a.expires_at')}`];
+    // The recycle bin lists binned pages only, and only to whoever may restore them.
+    const bin = opts.view === 'bin';
+    const clauses = [bin ? 'a.binned_at IS NOT NULL' : `${LIVE_A}`];
     const terms = searchTerms(opts.q);
     const searchJoins = terms.map((_, i) => `LEFT JOIN (SELECT artifact_id,1 AS hit FROM search_chunks WHERE search_chunks MATCH ? GROUP BY artifact_id) h${i} ON h${i}.artifact_id=a.id AND si.version=si.indexed_version AND si.status IN ('complete','partial')`).join(' ');
     const literal = (value: string) => `'${value.replaceAll("'", "''")}'`;
     const matched = terms.map((term, i) => `(instr(a.search_title,${literal(normalizeSearchText(term))})>0 OR h${i}.hit=1)`);
     const score = terms.length ? terms.map((term, i) => `(CASE WHEN ${matched[i]} THEN 1000 ELSE 0 END + CASE WHEN instr(a.search_title,${literal(normalizeSearchText(term))})>0 THEN 10 ELSE 0 END)`).join('+') : '0';
-    const args: (string | number)[] = [...terms.map(ftsTerm),principalId,principalId,now()];
+    const args: (string | number)[] = [...terms.map(ftsTerm),principalId,principalId,...(bin ? [] : [now()])];
     if (opts.artifactId) { clauses.push('a.id=?'); args.push(opts.artifactId); }
-    if (opts.artifactPermission) {
+    if (bin) {
+      if (!opts.admin && user?.role !== 'owner') { clauses.push("COALESCE(a.owner_id,'instance-owner')=?"); args.push(principalId); }
+    } else if (opts.artifactPermission) {
       if (opts.view === 'archived') clauses.push('a.archived=1');
     } else if (!opts.admin) {
       clauses.push('a.archived=?'); args.push(opts.view === 'archived' ? 1 : 0);
@@ -898,7 +935,7 @@ export class Registry extends DurableObject<Env> {
 }
 /** The audit actions each Activity filter shows. */
 export const ACTIVITY_KINDS: Record<string, string[]> = {
-  artifacts: ['publish','delete','rotate-comment-link','rotate-clean-link','revoke-clean-link','expired','archive','restore','rename','transfer','sharing_change','expiration'],
+  artifacts: ['publish','delete','delete_forever','bin_restore','purged','rotate-comment-link','rotate-clean-link','revoke-clean-link','expired','archive','restore','rename','transfer','sharing_change','expiration'],
   people: ['invite','invite_withdrawn','account_disabled','account_active'],
   credentials: ['credential_create','credential_revoke'],
   'sign-ins': ['sign_in'],
@@ -936,4 +973,4 @@ export function parseExpiration(value: unknown, maxTtl: number, secondsNow: numb
   return { expiresAt };
 }
 
-function toEntry(r: Row): Entry { return { id:r.id,slug:r.slug,title:r.title,createdAt:r.created_at,updatedAt:r.updated_at,expiresAt:r.expires_at,tip:r.tip,ownerId:r.owner_id ?? 'instance-owner',archived:!!r.archived,icon:r.icon ?? 'document' }; }
+function toEntry(r: Row): Entry { return { id:r.id,slug:r.slug,title:r.title,createdAt:r.created_at,updatedAt:r.updated_at,expiresAt:r.expires_at,tip:r.tip,ownerId:r.owner_id ?? 'instance-owner',archived:!!r.archived,icon:r.icon ?? 'document',binnedAt:r.binned_at ?? null,binReason:r.bin_reason ?? null }; }

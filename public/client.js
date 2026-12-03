@@ -157,7 +157,7 @@ export class Artifact {
     return call(this.base, { method: 'PUT', auth: this.auth, body: { parent, files: encodeFiles(stored), message, title, user, icon } });
   }
 
-  remove() { return call(this.base, { method: 'DELETE', auth: this.auth }); }
+  remove({ forever = false } = {}) { return call(forever ? `${this.base}?forever=1` : this.base, { method: 'DELETE', auth: this.auth }); }
 
   /** Replace the comment link; the old one stops working. Returns { commentToken, commentUrl }. */
   newCommentLink() { return call(`${this.base}/comment-link`, { method: 'POST', auth: this.auth }); }

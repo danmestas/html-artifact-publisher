@@ -1,7 +1,7 @@
 import type { Account } from './registry';
 import { searchTerms } from './search';
 import type { Caller } from './repo';
-import { ACTIVITY_KINDS, LOGIN_TTL, LOGIN_CODE_TTL, SESSION_TTL, REMEMBERED_SESSION_TTL, parseExpiration } from './registry';
+import { ACTIVITY_KINDS, binSeconds, LOGIN_TTL, LOGIN_CODE_TTL, SESSION_TTL, REMEMBERED_SESSION_TTL, parseExpiration } from './registry';
 import { safeReturnTo } from '../public/auth-return.js';
 import { genId, genToken, isoOrNull, sha256hex, timingSafeEqual } from './util';
 
@@ -121,7 +121,7 @@ async function libraryResults(req: Request, env: Env, user: Account | null, admi
     pagination = { page:Number(page), pageSize:Number(pageSize) };
   }
   const view = url.searchParams.get('view') ?? 'all', status = url.searchParams.get('status') ?? 'all';
-  if (!['all','mine','shared','starred','archived'].includes(view) || !['all','active','archived'].includes(status)) return error('Invalid filter');
+  if (!['all','mine','shared','starred','archived','bin'].includes(view) || !['all','active','archived'].includes(status)) return error('Invalid filter');
   let cursor = url.searchParams.get('cursor') ?? '';
   const q = (url.searchParams.get('q') ?? '').slice(0,300).trim();
   if (searchTerms(q).length > 12) return error('Search supports at most 12 terms');
@@ -160,7 +160,9 @@ async function libraryResults(req: Request, env: Env, user: Account | null, admi
   const artifacts = result.artifacts.map(e => {
     const document = {id:e.id,slug:e.slug,title:e.title,tip:e.tip,icon:e.icon,searchIndex:e.searchIndex,...(e.search ? {search:e.search} : {}),
       createdAt:isoOrNull(e.createdAt),updatedAt:isoOrNull(e.updatedAt),expiresAt:isoOrNull(e.expiresAt),viewerUrl:`${url.origin}/v/${e.slug ?? e.id}`};
-    return scope.artifactPermission ? {...document,permission:scope.artifactPermission,canManage:false} : {...e,...document};
+    if (scope.artifactPermission) return {...document,permission:scope.artifactPermission,canManage:false};
+    const binned = e.binnedAt == null ? {} : {binnedAt:isoOrNull(e.binnedAt),purgeAt:isoOrNull(e.binnedAt + binSeconds(env))};
+    return {...e,...document,...binned};
   });
   return json({...result,artifacts,nextCursor:result.nextCursor && cursorKind ? JSON.stringify([cursorKind,queryKey,result.nextCursor]) : result.nextCursor});
 }
@@ -168,7 +170,7 @@ async function libraryResults(req: Request, env: Env, user: Account | null, admi
 /** Account routes; null leaves the existing artifact/sync API in charge. */
 export async function accountRoutes(req: Request, env: Env): Promise<Response | null> {
   const url = new URL(req.url), path = url.pathname, method = req.method;
-  if (!/^\/api\/(session$|auth\/|library$|search$|admin\/|people(?:\/|$)|invitations$|credentials(?:\/|$)|artifacts\/[^/]+\/(sharing|manage|star|expiration-state)$)/.test(path)) return null;
+  if (!/^\/api\/(session$|auth\/|library$|search$|admin\/|people(?:\/|$)|invitations$|credentials(?:\/|$)|bin(?:\/[^/]+(?:\/restore)?)?$|artifacts\/[^/]+\/(sharing|manage|star|expiration-state)$)/.test(path)) return null;
   const r = registry(env); const actor = await identity(req,env);
   if (path==='/api/session' && method==='GET') return json({ user:actor.user ? publicUser(actor.user) : null });
   if (path==='/api/search') {
@@ -270,6 +272,35 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       const input = await smallBody(req);
       if (!input || Object.keys(input).length) return error('Expected an empty object');
       return json(await r.startSearchBackfill(),202);
+    }
+    return error('Method not allowed',405);
+  }
+  if (path==='/api/bin' && method==='GET') {
+    // The recycle bin as the library lists it: one's own binned pages, or
+    // every binned page for the instance owner and instance automation.
+    if (!actor.legacy && !actor.user) return error('Sign in required',401);
+    const listed = new URL(req.url); listed.searchParams.set('view','bin');
+    return libraryResults(new Request(listed,req),env,actor.user,actor.legacy || actor.user?.role==='owner');
+  }
+  const binned = /^\/api\/bin\/([A-Za-z0-9_-]{1,64})(\/restore)?$/.exec(path);
+  if (binned) {
+    // The recycle bin: its owner, the instance owner, or instance automation
+    // may restore a page or delete it forever. Nobody else learns it exists.
+    if (!actor.legacy && !actor.user) return error('Sign in required',401);
+    const entry = await r.get(binned[1]!);
+    if (!entry || entry.binnedAt == null
+      || (!actor.legacy && actor.user!.role!=='owner' && entry.ownerId!==actor.user!.id)) return error('Not found',404);
+    const actorId = actor.user?.id ?? 'instance-owner';
+    if (binned[2] && method==='POST') {
+      if (!(await env.REPO.getByName(entry.id).restore(actorId,entry.title))) return error('Not found',404);
+      return json({ ok:true,id:entry.id,viewerUrl:`${url.origin}/v/${entry.slug ?? entry.id}` });
+    }
+    if (!binned[2] && method==='DELETE') {
+      if (actor.user && await needsReauthentication(req,env,actor)) return reauthenticationError();
+      await r.remove(entry.id);
+      await env.REPO.getByName(entry.id).destroy();
+      await r.audit(actorId,'delete_forever',entry.id,entry.title);
+      return new Response(null,{ status:204 });
     }
     return error('Method not allowed',405);
   }

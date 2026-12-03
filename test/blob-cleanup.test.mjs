@@ -66,7 +66,7 @@ test('bytes another artifact pushed a pointer to, from a clone, survive this one
     await runFile(fsclient, ['clone', b.cloneUrl, clone], { timeout: 60000 });
     await runFile(fsclient, ['push', clone, b.cloneUrl, 'pushed.png', `@${pointer}`, 'pointer from a clone'], { timeout: 60000 });
 
-    assert.equal((await call(`/api/artifacts/${a.id}`, { method: 'DELETE', token: a.write })).status, 204);
+    assert.equal((await call(`/api/artifacts/${a.id}?forever=1`, { method: 'DELETE', token: a.write })).status, 204);
     await served(w, call, b, 'pushed.png', bytes);
   });
 });
@@ -80,7 +80,7 @@ test('bytes someone uploaded and has not used yet survive an artifact that also 
     // The owner uploads the same bytes for an artifact it has not created yet.
     assert.equal((await call(`/api/blobs/${sha}`, { method: 'PUT', bearer: w.owner, raw: bytes })).status, 200);
 
-    assert.equal((await call(`/api/artifacts/${a.id}`, { method: 'DELETE', token: a.write })).status, 204);
+    assert.equal((await call(`/api/artifacts/${a.id}?forever=1`, { method: 'DELETE', token: a.write })).status, 204);
     const created = await call('/api/artifacts', { method: 'POST', bearer: w.owner, body: { title: 'later', files: { 'index.html': Buffer.from('<img src="img.png">').toString('base64'), 'img.png': Buffer.from(pointerText(bytes)).toString('base64') } } });
     assert.equal(created.status, 201, await created.clone().text());
     const c = await created.json();
@@ -97,7 +97,7 @@ test('a deletion still running is not taken for an abandoned one', async () => {
     assert.equal((await put(a)).status, 201);
     assert.equal((await commitPointer(call, a, bytes)).status, 200);
 
-    const deleting = call(`/api/artifacts/${a.id}`, { method: 'DELETE', token: a.write });
+    const deleting = call(`/api/artifacts/${a.id}?forever=1`, { method: 'DELETE', token: a.write });
     await new Promise(r => setTimeout(r, 2000));
     assert.equal((await put(b)).status, 409, 'the deletion is still running');
     assert.equal((await deleting).status, 204);

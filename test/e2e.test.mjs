@@ -333,6 +333,8 @@ test('blobs: upload, commit, signed links, ranges, sharing and cleanup', async (
   assert.equal((await fetch(base + link.url)).status, 403, "a deleted artifact's links stop working");
   assert.equal((await head(`/api/blobs/${sha}`)).status, 200, 'still used by the second artifact');
   await art.remove();
+  assert.equal((await head(`/api/blobs/${sha}`)).status, 200, 'the recycle bin keeps the bytes of the last artifact using them');
+  for (const binned of [a, b]) assert.equal((await api(`/api/bin/${binned.id}`, { method: 'DELETE', bearer: owner })).status, 204);
   assert.equal((await head(`/api/blobs/${sha}`)).status, 404, 'deleted with its last artifact');
 
   // The CLI: a binary file goes to R2, and read --out brings back the real bytes.

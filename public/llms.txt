@@ -144,8 +144,9 @@ something meant to be shared. The 7d default applies only when `--ttl` is
 omitted, for compatibility; it is not a recommended choice.
 
 For a temporary link, report the verified `expiresAt` with its time zone. While
-the artifact still has a deadline, reaching it deletes the content and history
-permanently — cleanup is not reversible. Clearing the deadline with `expire …
+the artifact still has a deadline, reaching it moves the artifact to the recycle
+bin: its links close, and 30 days later the content and history are deleted for
+good unless its owner runs `restore`. Clearing the deadline with `expire …
 never` instead preserves the artifact, its link and its history. To promote a
 temporary artifact to sharing, clear the deadline that way and verify a null
 `expiresAt` on the same artifact (same id and link), with no duplicate created.
@@ -194,7 +195,7 @@ the creator's or instance owner's account-backed automation credential (or the l
 instance bearer); an edit link alone cannot change expiration. JSON output includes
 `viewerUrl`, `expiresAt`, `linkVerified` and `expirationPending` (true means the deadline
 was accepted but its library projection is still retrying). `never` clears the deadline
-and keeps the artifact; reaching an unexpired deadline deletes content and history permanently.
+and keeps the artifact; reaching an unexpired deadline moves the artifact to the 30-day recycle bin.
 
 ## Search remotely
 

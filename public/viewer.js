@@ -3750,8 +3750,8 @@ $('deleteBtn').addEventListener('click', async () => {
   closePopovers();
   const ok = await confirmDialog({
     title: 'Delete artifact',
-    body: `Permanently delete “${info.title}” and its whole history? Private collaboration links will stop working. Published public snapshots remain available until explicitly unpublished. This cannot be undone.`,
-    confirmLabel: 'Permanently delete artifact',
+    body: `Move “${info.title}” to the recycle bin? Its links stop working now. The owner can restore it, with its history, from the library’s recycle bin for 30 days; after that it is deleted for good. Published public snapshots remain available until explicitly unpublished.`,
+    confirmLabel: 'Move to recycle bin',
     danger: true,
     typed: 'DELETE',
   });

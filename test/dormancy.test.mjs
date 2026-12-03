@@ -13,7 +13,7 @@ const work = mkdtempSync(join(tmpdir(), 'dormancy-'));
 let app, cookie = '';
 before(async () => {
   const port = await freePort();
-  app = await startWorker(work, { DORMANCY_MODE: 'on', OWNER_EMAIL: 'owner@example.com', APP_ORIGIN: `http://127.0.0.1:${port}`, TEST_MAIL_TRANSPORT: 'loopback' }, { port });
+  app = await startWorker(work, { DORMANCY_MODE: 'on', TEST_DORMANCY_SLEEP_HOLD_MS: '400', OWNER_EMAIL: 'owner@example.com', APP_ORIGIN: `http://127.0.0.1:${port}`, TEST_MAIL_TRANSPORT: 'loopback' }, { port });
   const post = (path, body) => fetch(app.base + path, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: app.base }, body: JSON.stringify(body) });
   const { loginUrl } = await (await post('/api/auth/request', { email: 'owner@example.com' })).json();
   cookie = (await post('/api/auth/verify', { token: new URL(loginUrl).hash.slice(7) })).headers.get('Set-Cookie').split(';')[0];
@@ -137,6 +137,18 @@ test('search, rename and a new deadline work on a dormant page', async () => {
   assert.equal(shown.title, 'Quiet page, renamed');
   assert.equal(shown.expiresAt, deadline);
   assert.ok((await manage({ expiresAt: null })).status < 300);
+});
+
+test('a comment that arrives while the page is going to sleep wakes it and is kept', async () => {
+  quiet(quietPage);
+  const pass = run();
+  await new Promise(resolve => setTimeout(resolve, 150));
+  const [posted, read] = await Promise.all([comment(quietPage, quietPage.comment, 'Mid-sleep thought'), (async () => { await new Promise(r => setTimeout(r, 20)); return info(quietPage); })()]);
+  assert.ok((await pass).slept.includes(quietPage.id), 'the pass had started on it');
+  assert.ok(posted.status < 300, await posted.text());
+  assert.equal(read.status, 200, 'a read caught mid-sleep still gets an answer');
+  assert.equal((await (await info(quietPage)).json()).dormant, undefined);
+  assert.ok(JSON.stringify(await threads(quietPage)).includes('Mid-sleep thought'));
 });
 
 test('a dormant page can still be deleted to the recycle bin and restored', async () => {

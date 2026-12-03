@@ -638,9 +638,6 @@ interface UpdateBody {
 }
 
 /** Wake a dormant page: rebuild its repository from the archive. True once it is live again. */
-async function wakeArtifact(env: Env, id: string): Promise<boolean> {
-  return wakeDormant(env, id);
-}
 
 /**
  * A dormant page, read-only: details, the newest version's files and its
@@ -701,7 +698,12 @@ async function serveDormant(req: Request, env: Env, entry: Entry, rest: string, 
  * anonymous reader cannot keep a page from going quiet.
  */
 async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id: string, rest: string): Promise<Response> {
-  const response = await artifactRequest(req, env, ctx, id, rest);
+  // A request that found the page live can reach its Repo just after it went
+  // to sleep, and find it empty. Run it once more: a read then gets the
+  // dormant view and a change wakes the page, as if it had arrived later.
+  const again = req.method === 'GET' || req.method === 'HEAD' ? req : req.clone();
+  let response = await artifactRequest(req, env, ctx, id, rest);
+  if (response.status === 404 && (await registry(env).get(id))?.dormantAt) response = await artifactRequest(again, env, ctx, id, rest);
   // A delete is not work on the page: it is going to the recycle bin.
   if (!['GET', 'HEAD', 'OPTIONS', 'DELETE'].includes(req.method) && response.ok) {
     ctx.waitUntil((async () => {
@@ -733,7 +735,7 @@ async function artifactRequest(req: Request, env: Env, ctx: ExecutionContext, id
     const hashes = await registry(env).dormantHashes(id);
     const role = hashes ? await dormantRole(hashes, who) : null;
     if (role !== 'comment' && role !== 'write') return json({ error: 'not found', code: 'not_found' }, 404);
-    if (!(await wakeArtifact(env, id))) return json({ error: 'this page is waking up; try again shortly', code: 'unavailable' }, 503);
+    if (!(await wakeDormant(env, id))) return json({ error: 'this page is waking up; try again shortly', code: 'unavailable' }, 503);
   }
   if (rest === '/wake' && method === 'POST') {
     if ((await stub.role(who)) !== 'write') return json({ error: 'not found', code: 'not_found' }, 404);

@@ -1190,6 +1190,10 @@ export class Repo extends DurableObject<Env> {
       if (!info.ok || !bundle.ok || !info.result || !bundle.result) return { ok: false, reason: 'unreadable' };
       const archive = dumpDatabase(this.ctx.storage);
       if (!archive) return { ok: false, reason: 'unsupported schema' };
+      // Test-only: hold the gate after the snapshot so a request can arrive
+      // mid-sleep. Unset in production.
+      const hold = Number((this.env as unknown as Record<string, string | undefined>).TEST_DORMANCY_SLEEP_HOLD_MS || 0);
+      if (hold) await new Promise(resolve => setTimeout(resolve, hold));
       const packed = await gzip(new TextEncoder().encode(JSON.stringify(archive)));
       const view = { v: 1, id: row.id, title: row.title, createdAt: row.created_at, info: info.result, bundle: bundle.result };
       await this.env.BLOBS.put(dormantArchiveKey(row.id), packed);

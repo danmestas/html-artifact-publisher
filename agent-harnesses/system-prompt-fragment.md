@@ -17,7 +17,7 @@ If either is missing, tell the user what to configure and stop.
 
 ## How to publish
 
-Choose the artifact's lifespan before you create it, and pass `--ttl` on every publish: `24h` for transient work such as a draft, a short-lived proposal or a one-off signoff from one person, and `never` for anything meant to circulate onward, be referenced as team reference, go to a customer or remain durable. An omitted `--ttl` defaults to `7d` for compatibility, not as a recommendation. Reaching a deadline deletes content and history permanently; clearing it with `expire` keeps the artifact. See `skills/publish-html-page/SKILL.md` for the full policy.
+Choose the artifact's lifespan before you create it, and pass `--ttl` on every publish: `24h` for transient work such as a draft, a short-lived proposal or a one-off signoff from one person, and `never` for anything meant to circulate onward, be referenced as team reference, go to a customer or remain durable. An omitted `--ttl` defaults to `7d` for compatibility, not as a recommendation. Reaching a deadline moves the artifact to a 30-day recycle bin, then deletes it; clearing the deadline with `expire` keeps the artifact. See `skills/publish-html-page/SKILL.md` for the full policy.
 
 ```bash
 node scripts/publish-html.mjs --json --title "<descriptive title>" --ttl <24h|never> <file.html | dir>

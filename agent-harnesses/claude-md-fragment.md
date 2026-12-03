@@ -4,7 +4,7 @@ When asked to publish, share, or upload an HTML file, use the publisher script.
 
 **Required env vars:** `HTML_PUBLISHER_URL` (Worker base URL) and `HTML_PUBLISHER_TOKEN` (bearer token). If either is missing, say so and stop.
 
-**Choose the lifespan before you create.** Pass `--ttl` on every publish: `24h` for transient work such as a draft, a short-lived proposal or a one-off signoff from one person, and `never` for anything meant to circulate onward, be referenced as team reference, go to a customer or remain durable. An omitted `--ttl` defaults to `7d` for compatibility, not as a recommendation. Reaching a deadline deletes content and history permanently; clearing it with `expire` keeps the artifact. See `skills/publish-html-page/SKILL.md` for the full policy.
+**Choose the lifespan before you create.** Pass `--ttl` on every publish: `24h` for transient work such as a draft, a short-lived proposal or a one-off signoff from one person, and `never` for anything meant to circulate onward, be referenced as team reference, go to a customer or remain durable. An omitted `--ttl` defaults to `7d` for compatibility, not as a recommendation. Reaching a deadline moves the artifact to a 30-day recycle bin, then deletes it; clearing the deadline with `expire` keeps the artifact. See `skills/publish-html-page/SKILL.md` for the full policy.
 
 **Publish:**
 ```bash

@@ -62,8 +62,8 @@
     "TEST_EXPIRATION_ALARM_HOLD_MS": "",
     // Maximum TTL in seconds (30 days)
     "MAX_TTL_SECONDS": "2592000",
-    // Default TTL when not specified (7 days)
-    "DEFAULT_TTL_SECONDS": "604800",
+    // Default TTL when not specified: 0 keeps the artifact (the lifecycle handles old ones)
+    "DEFAULT_TTL_SECONDS": "0",
     // How long a deleted or expired artifact stays in the recycle bin (30 days)
     "BIN_SECONDS": "2592000",
     // Maximum request body in bytes (10 MB)

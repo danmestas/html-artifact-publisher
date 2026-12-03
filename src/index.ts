@@ -543,7 +543,12 @@ interface CreateBody {
   user?: string;
   files?: Record<string, string>;
   cleanLink?: boolean;
+  project?: string | null;
 }
+
+/** A project names the repository a page came from (owner/name); anything else is refused. */
+const validProject = (p: unknown): p is string | null | undefined => p == null || (typeof p === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(p));
+const PROJECT_ERROR = 'project must be 1-200 characters: letters, digits, dot, underscore, slash and hyphen';
 
 async function handleCreate(req: Request, env: Env): Promise<Response> {
   const actor = await identity(req, env);
@@ -556,6 +561,7 @@ async function handleCreate(req: Request, env: Env): Promise<Response> {
     return json({ error: 'slug must be 1-64 chars: lowercase letters, digits, hyphens' }, 400);
   }
   if (!validIcon(b.icon)) return json({ error: `icon must be null or one of: ${ICON_NAMES.join(', ')}` }, 400);
+  if (!validProject(b.project)) return json({ error: PROJECT_ERROR }, 400);
   const pointers = pointersIn(b.files);
   const shas = Object.values(pointers).map(p => p.sha256);
   const missing = await missingBlobs(env, pointers, await registry(env).allowedBlobs('', [principal(actor)], shas));
@@ -569,7 +575,7 @@ async function handleCreate(req: Request, env: Env): Promise<Response> {
   const writeToken = genToken();
   const cleanToken = b.cleanLink === true ? genToken() : '';
 
-  if (!(await registry(env).add({ id, slug: b.slug ?? null, title, createdAt: now, updatedAt: now, expiresAt, tip: '', ownerId: actor.user?.id ?? 'instance-owner', icon: b.icon ?? 'document' }))) {
+  if (!(await registry(env).add({ id, slug: b.slug ?? null, title, createdAt: now, updatedAt: now, expiresAt, tip: '', ownerId: actor.user?.id ?? 'instance-owner', icon: b.icon ?? 'document', project: b.project ?? null }))) {
     return json({ error: 'Slug already in use' }, 409);
   }
   // The Repo indexes only blobs already authorized for this artifact. Retain
@@ -625,6 +631,7 @@ interface UpdateBody {
   user?: string;
   title?: string;
   files?: Record<string, string>;
+  project?: string | null;
 }
 
 async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id: string, rest: string): Promise<Response> {
@@ -656,6 +663,8 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
       }
       const r = (await stub.op(who, { op: 'info' })) as FossilReply<Record<string, unknown>>;
       if (!r.ok) return reply(r);
+      // A named account opening the page is a use; anonymous link holders are not.
+      if (actor.user) ctx.waitUntil(registry(env).used(id));
       const [meta, readToken, commentToken, cleanToken, flag] = await Promise.all([
         stub.info(),
         // Only a Registry-authorized manager may retrieve the reusable read
@@ -682,6 +691,7 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
       if (b.title !== undefined && actor.user && !canManage) return json({ error: 'Artifact owner required to rename' }, 403);
       if ((await stub.role(who)) !== 'write') return reply(await stub.op(who, { op: 'commit' }));
       if (!validIcon(b.icon)) return json({ error: `icon must be null or one of: ${ICON_NAMES.join(', ')}` }, 400);
+      if (!validProject(b.project)) return json({ error: PROJECT_ERROR }, 400);
       const pointers = pointersIn(b.files);
       // Record the references before checking R2, so no other artifact's deletion removes these blobs mid-commit.
       // Blobs being deleted are not referenced, and so count as missing.
@@ -700,7 +710,7 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
       }
       if (!r.ok || !r.result) return reply(r);
       if (title) await stub.rename(title);
-      await registry(env).touch(id, r.result.tip, title, b.icon);
+      await registry(env).touch(id, r.result.tip, title, b.icon, b.project ?? null);
       if (actor.legacy || actor.user) await registry(env).consumeUploads(principal(actor), allowed);
       wakeOnHeader(env, ctx, req, id, r.result.tip, user);
       return json(r.result);
@@ -891,6 +901,8 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
     if (!r.ok || !r.result) return reply(r);
     const { discussion, author, ...result } = r.result;
     if (!discussion) wakeOnTicket(env, ctx, id, result.ticketUuid, result.artifact, author, ticketKind(!change.ticketUuid, change.fields));
+    // Any comment, from an account or through a comment link, is a use.
+    ctx.waitUntil(registry(env).used(id));
     return json(result, change.ticketUuid ? 200 : 201);
   }
   const attachments = await handleAttachments(req, env, id, rest, who, actor);

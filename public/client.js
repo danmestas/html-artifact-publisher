@@ -151,10 +151,10 @@ export class Artifact {
   }
 
   /** A new check-in on top of `parent`, which must still be the tip. Returns { tip, parent }. */
-  async publish(parent, files, message, { title, user, icon } = {}) {
+  async publish(parent, files, message, { title, user, icon, project } = {}) {
     if (!validIcon(icon)) throw new TypeError('Invalid artifact icon');
     const stored = await withBlobs(files, `${this.base}/blobs`, this.auth);
-    return call(this.base, { method: 'PUT', auth: this.auth, body: { parent, files: encodeFiles(stored), message, title, user, icon } });
+    return call(this.base, { method: 'PUT', auth: this.auth, body: { parent, files: encodeFiles(stored), message, title, user, icon, ...(project ? { project } : {}) } });
   }
 
   remove({ forever = false } = {}) { return call(forever ? `${this.base}?forever=1` : this.base, { method: 'DELETE', auth: this.auth }); }
@@ -230,12 +230,12 @@ export class Artifact {
 }
 
 /** Owner calls, with the bearer token. */
-export async function createArtifact(origin, bearer, { title, slug, ttlSeconds, message, user, files, icon, cleanLink }) {
+export async function createArtifact(origin, bearer, { title, slug, ttlSeconds, message, user, files, icon, cleanLink, project }) {
   if (!validIcon(icon)) throw new TypeError('Invalid artifact icon');
   const stored = await withBlobs(files, `${origin}/api/blobs`, `Bearer ${bearer}`);
   return call(`${origin}/api/artifacts`, {
     method: 'POST', auth: `Bearer ${bearer}`,
-    body: { title, slug, ttlSeconds, message, user, icon, ...(cleanLink ? { cleanLink: true } : {}), files: encodeFiles(stored) },
+    body: { title, slug, ttlSeconds, message, user, icon, ...(cleanLink ? { cleanLink: true } : {}), ...(project ? { project } : {}), files: encodeFiles(stored) },
   });
 }
 

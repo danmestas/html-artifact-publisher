@@ -162,7 +162,7 @@ async function libraryResults(req: Request, env: Env, user: Account | null, admi
       createdAt:isoOrNull(e.createdAt),updatedAt:isoOrNull(e.updatedAt),expiresAt:isoOrNull(e.expiresAt),viewerUrl:`${url.origin}/v/${e.slug ?? e.id}`};
     if (scope.artifactPermission) return {...document,permission:scope.artifactPermission,canManage:false};
     const binned = e.binnedAt == null ? {} : {binnedAt:isoOrNull(e.binnedAt),purgeAt:isoOrNull(e.binnedAt + binSeconds(env))};
-    return {...e,...document,...binned};
+    return {...e,...document,...binned,lastUsedAt:isoOrNull(e.lastUsedAt ?? null),project:e.project ?? null};
   });
   return json({...result,artifacts,nextCursor:result.nextCursor && cursorKind ? JSON.stringify([cursorKind,queryKey,result.nextCursor]) : result.nextCursor});
 }

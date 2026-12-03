@@ -37,7 +37,8 @@ Publish options:
   --icon <name>      Generic icon (publish and update; omitted updates preserve it).
                      ${ICON_NAMES.join(', ')}
   --ttl <duration>   Lifespan: 1h, 6h, 24h, 7d, 30d, never.
-                     Pass --ttl on every publish; omitted default: 7d (compatibility)
+                     Pass --ttl on every publish; omitted, the artifact is kept (never)
+  --project <name>   Repository the page belongs to (default: this folder's git origin, as owner/name)
   --slug <slug>      Optional vanity slug
   --message <text>   Check-in comment (default: "Publish <name>" / "Update <name>")
   --notes <file>     Store <file> as NOTES.md next to index.html (publish and update);
@@ -105,7 +106,7 @@ Links:
 
 const args = process.argv.slice(2);
 const booleanFlags = new Set(['--clean-link', '--revoke', '--forever', '--delete-local', '--json', '--copy', '--no-clipboard', '--once', '--help', '-h']);
-const flagsWithValues = new Set(['--icon', '--title', '--ttl', '--slug', '--message', '--notes', '--out', '--since', '--interval', '--cache', '--limit', '--cursor', '--artifact']);
+const flagsWithValues = new Set(['--icon', '--title', '--ttl', '--project', '--slug', '--message', '--notes', '--out', '--since', '--interval', '--cache', '--limit', '--cursor', '--artifact']);
 const parsedFlags = new Map();
 const positional = [];
 for (let i = 0; i < args.length; i++) {
@@ -173,6 +174,23 @@ function env(name) {
   const v = process.env[name];
   if (!v) die(`${name} environment variable is required`);
   return v.replace(/\/$/, '');
+}
+
+/**
+ * The repository a page belongs to: --project, else this folder's git origin
+ * reduced to owner/name. None outside a repository, or with no origin.
+ */
+function projectField() {
+  const given = flagValue('--project');
+  if (given !== undefined) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(given)) die('invalid --project: use owner/name', 2);
+    return { project: given };
+  }
+  const r = spawnSync('git', ['remote', 'get-url', 'origin'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const remote = r.status === 0 ? r.stdout.trim() : '';
+  const m = /[:/]([^/:]+)\/([^/]+?)(?:\.git)?\/?$/.exec(remote);
+  const project = m ? `${m[1]}/${m[2]}` : '';
+  return /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(project) ? { project } : {};
 }
 
 function parseTtl(raw) {
@@ -282,7 +300,7 @@ async function publish() {
 
   const rawTtl = flagValue('--ttl');
   if (rawTtl === undefined && !jsonOnly) {
-    console.warn('Warning: --ttl omitted; using the 7d compatibility default. Pass --ttl 24h, --ttl never, or an explicit duration.');
+    console.warn('Note: --ttl omitted; the artifact is kept. Pass --ttl 24h for a short-lived link, or --ttl never to say so.');
   }
   const result = await createArtifact(base, token, {
     title,
@@ -290,8 +308,9 @@ async function publish() {
     files,
     user,
     message: flagValue('--message') ?? `Publish ${sourceName}`,
-    ttlSeconds: parseTtl(rawTtl ?? '7d'),
+    ttlSeconds: parseTtl(rawTtl ?? 'never'),
     slug: flagValue('--slug'),
+    ...projectField(),
     cleanLink: hasFlag('--clean-link'),
   });
   output({
@@ -363,7 +382,7 @@ async function update() {
   let result;
   try {
     result = await link.art.publish(tip, files, flagValue('--message') ?? `Update ${basename(filePath)}`, {
-      title: flagValue('--title'), user, icon,
+      title: flagValue('--title'), user, icon, ...projectField(),
     });
   } catch (e) {
     if (e instanceof ConflictError) die(`${e.message}. Nothing was saved.`, 3);

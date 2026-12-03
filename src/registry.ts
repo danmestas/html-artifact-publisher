@@ -696,11 +696,6 @@ export class Registry extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     return sql.exec<Account>(`SELECT a.*${credential ? ',s.access AS credential_access' : ''} FROM accounts a JOIN ${credential ? 'credentials' : 'sessions'} s ON s.user_id=a.id WHERE s.hash=? AND a.status='active' ${credential ? '' : 'AND s.expires > ?'}`, ... (credential ? [hash] : [hash,now()])).toArray()[0] ?? null;
   }
-  /** Long-lived remembered sessions need recent proof before increasing access. */
-  async sessionNeedsReauth(hash: string): Promise<boolean> {
-    const session = this.ctx.storage.sql.exec<{ authenticated_at: number; remembered: number }>('SELECT authenticated_at,remembered FROM sessions WHERE hash = ? AND expires > ?',hash,now()).toArray()[0];
-    return !session || (!!session.remembered && session.authenticated_at + 15 * 60 <= now());
-  }
   async discardLogin(hash: string): Promise<void> { this.ctx.storage.sql.exec('DELETE FROM logins WHERE hash = ?',hash); }
   async logout(hash: string): Promise<void> { this.ctx.storage.sql.exec('DELETE FROM sessions WHERE hash = ?',hash); }
   async credentials(userId: string) {

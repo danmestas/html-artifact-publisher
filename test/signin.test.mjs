@@ -69,64 +69,24 @@ async function withAuth(body) {
 }
 
 const tokenOf = login => new URL(login.loginUrl).hash.slice(7);
-test('an old remembered session must reauthenticate before creating credentials, but may still read and sign out', async () => {
-  await withAuth(async ({ api, request, expire }) => {
-    const login = await request();
-    const confirmed = await api('/api/auth/verify', { token: tokenOf(login), rememberDevice: true });
-    const initial = await api('/api/credentials', { name: 'Fresh sign-in' }, confirmed.cookie);
-    assert.equal(initial.response.status, 201, 'a fresh authentication may create a credential');
-    expire('UPDATE sessions SET authenticated_at=0');
-    assert.equal((await api('/api/session', undefined, confirmed.cookie)).data.user.email, 'owner@example.com');
-    const blocked = await api('/api/credentials', { name: 'Needs reauthentication' }, confirmed.cookie);
-    assert.equal(blocked.response.status, 403);
-    assert.equal(blocked.data.reauthRequired, true);
-    assert.equal((await api('/api/credentials', undefined, confirmed.cookie)).data.credentials.length, 1, 'the blocked action made no change');
-    assert.equal((await api(`/api/credentials/${initial.data.id}`, undefined, confirmed.cookie, 'DELETE')).response.status, 200, 'revoking a credential remains immediately available');
-    const again = await request();
-    const renewed = await api('/api/auth/verify', { challenge: again.challenge, code: again.loginCode, rememberDevice: true }, confirmed.cookie);
-    assert.equal(renewed.response.status, 200);
-    assert.equal((await api('/api/session', undefined, confirmed.cookie)).data.user, null, 'reauthentication revokes the overwritten browser session');
-    assert.equal((await api('/api/credentials', { name: 'After reauthentication' }, renewed.cookie)).response.status, 201);
-    await api('/api/auth/logout', {}, renewed.cookie);
-    assert.equal((await api('/api/session', undefined, renewed.cookie)).data.user, null);
-  });
-});
-test('old remembered sessions cannot increase named access or transfer ownership, but may revoke access', async () => {
+test('an old remembered session is never asked to sign in again', async () => {
   await withAuth(async ({ api, request, expire }) => {
     const login = await request();
     const owner = await api('/api/auth/verify', { token: tokenOf(login), rememberDevice: true });
-    const members = [];
-    for (const email of ['first@example.com', 'second@example.com']) {
-      const invited = await api('/api/invitations', { email }, owner.cookie);
-      const member = await api('/api/auth/verify', { token: new URL(invited.data.loginUrl).hash.slice(7) });
-      members.push(member);
-    }
-    const artifact = await api('/api/artifacts', { title: 'Security fixture', ttlSeconds: null, files: { 'index.html': Buffer.from('<h1>Private</h1>').toString('base64') } }, owner.cookie);
+    const invited = await api('/api/invitations', { email: 'first@example.com' }, owner.cookie);
+    const member = await api('/api/auth/verify', { token: new URL(invited.data.loginUrl).hash.slice(7) });
+    const artifact = await api('/api/artifacts', { title: 'Old session fixture', ttlSeconds: null, files: { 'index.html': Buffer.from('<h1>Private</h1>').toString('base64') } }, owner.cookie);
     assert.equal(artifact.response.status, 201);
     const path = `/api/artifacts/${artifact.data.id}`;
-    await api(path + '/sharing', { userId: members[0].data.user.id, permission: 'read' }, owner.cookie, 'PUT');
-    const guest = await api(path + '/guest', { name: 'Claimed guest' }, members[0].cookie, 'PUT');
-    assert.equal(guest.response.status, 200);
-    assert.equal((await api(path + '/guest/claim', {}, members[0].cookie + '; ' + guest.cookie)).response.status, 200);
+    // Signed in long ago on a remembered device: every action still just works.
     expire('UPDATE sessions SET authenticated_at=0');
-    const upgrade = await api(path + `/guests/${guest.data.guest.id}/upgrade`, { permission: 'write' }, owner.cookie);
-    assert.equal(upgrade.response.status, 403);
-    assert.equal(upgrade.data.reauthRequired, true, 'guest upgrades cannot bypass fresh-authentication requirements');
-    assert.equal((await api(path, undefined, members[0].cookie)).data.role, 'read');
-    const grant = await api(path + '/sharing', { userId: members[1].data.user.id, permission: 'write' }, owner.cookie, 'PUT');
-    assert.equal(grant.response.status, 403);
-    assert.equal(grant.data.reauthRequired, true);
-    assert.equal((await api(path, undefined, members[1].cookie)).response.status, 404, 'a blocked grant never became access');
-    const transfer = await api(path + '/manage', { ownerId: members[1].data.user.id }, owner.cookie, 'PATCH');
-    assert.equal(transfer.response.status, 403);
-    assert.equal(transfer.data.reauthRequired, true);
-    assert.equal((await api('/api/invitations', { email: 'blocked@example.com' }, owner.cookie)).response.status, 403);
-    assert.equal((await api(path + '/sharing', { userId: members[0].data.user.id, permission: null }, owner.cookie, 'PUT')).response.status, 200, 'removing a grant never needs another email');
-    assert.equal((await api(`/api/people/${members[1].data.user.id}`, { status: 'disabled' }, owner.cookie, 'PATCH')).response.status, 200, 'suspending an account remains immediate');
-    assert.equal((await api('/api/session', undefined, members[1].cookie)).data.user, null, 'suspension revokes existing sessions');
-    const reactivate = await api(`/api/people/${members[1].data.user.id}`, { status: 'active' }, owner.cookie, 'PATCH');
-    assert.equal(reactivate.response.status, 403);
-    assert.equal(reactivate.data.reauthRequired, true);
+    assert.equal((await api('/api/credentials', { name: 'Old session' }, owner.cookie)).response.status, 201);
+    assert.equal((await api(path + '/sharing', { userId: member.data.user.id, permission: 'write' }, owner.cookie, 'PUT')).response.status, 200);
+    assert.equal((await api(path, undefined, member.cookie)).data.role, 'write');
+    assert.equal((await api('/api/invitations', { email: 'second@example.com' }, owner.cookie)).response.status, 200);
+    assert.equal((await api(path + '/manage', { ownerId: member.data.user.id }, owner.cookie, 'PATCH')).response.status, 200);
+    assert.equal((await api(`/api/people/${member.data.user.id}`, { status: 'disabled' }, owner.cookie, 'PATCH')).response.status, 200);
+    assert.equal((await api(`/api/people/${member.data.user.id}`, { status: 'active' }, owner.cookie, 'PATCH')).response.status, 200);
   });
 });
 

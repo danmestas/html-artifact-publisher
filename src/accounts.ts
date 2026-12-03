@@ -30,10 +30,6 @@ export async function identity(req: Request, env: Env): Promise<{ user: Account 
   const token = sessionToken(req);
   return { user:token ? await r.authenticate(await sha256hex(token)) : null,legacy:false,explicit:false };
 }
-export async function needsReauthentication(req: Request, env: Env, actor: Awaited<ReturnType<typeof identity>>): Promise<boolean> {
-  return !actor.explicit && await registry(env).sessionNeedsReauth(await sha256hex(sessionToken(req)));
-}
-export const reauthenticationError = () => json({ error:'Sign in again to confirm this security change. Nothing was changed.',reauthRequired:true },403);
 
 export async function artifactCaller(req: Request, env: Env, id: string): Promise<Caller> {
   const actor = await identity(req,env);
@@ -316,7 +312,6 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       return restored.projected ? json(body) : json({ ...body,restorePending:true },202);
     }
     if (!binned[2] && method==='DELETE') {
-      if (actor.user && await needsReauthentication(req,env,actor)) return reauthenticationError();
       // The Repo claims the purge first, so a concurrent restore cannot win
       // and a stale request cannot destroy a page restored meanwhile.
       // Audited by the Repo's removal, once, even if the alarm has to finish it.
@@ -328,10 +323,6 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
   const user = actor.user;
   if (!user) return error('Sign in required',401);
   const admin = user.role==='owner';
-  // Ordinary reads and emergency revocations never require a new email. Only
-  // authority-increasing actions step up an old remembered browser session.
-  const needsReauth = () => needsReauthentication(req,env,actor);
-  const reauth = reauthenticationError;
   if (path.startsWith('/api/admin/') || path.startsWith('/api/people') || path==='/api/invitations') {
     if (!admin) return error('Instance owner required',403);
   }
@@ -365,7 +356,6 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
     if (!address || (b?.name!==undefined && (typeof b.name!=='string' || b.name.length>100))) return error('Valid email and name required');
     const existing = await r.byEmail(address);
     if (existing && existing.status!=='invited') return error('Account already exists',409);
-    if (await needsReauth()) return reauth();
     if (!(await r.rate([`email:${await sha256hex(address)}`]))) { const retryAfter = await r.rateWait(`email:${await sha256hex(address)}`); return json({ error:`Please wait ${Math.max(1,Math.ceil(retryAfter/60))} minutes before resending`,retryAfter },429,{ 'Retry-After':String(retryAfter) }); }
     const invited = await r.invite(address,typeof b?.name==='string' ? b.name.trim() || address : address);
     const response = await sendLogin(req,env,invited);
@@ -384,7 +374,6 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
     if (!target) return error('Account not found',404);
     if (target.role==='owner') return error('Cannot change the instance owner',403);
     if (b?.status!=='active' && b?.status!=='disabled') return error('Invalid status');
-    if (b.status === 'active' && await needsReauth()) return reauth();
     await r.status(target.id,b.status); await r.audit(user.id,`account_${b.status}`,null,null,target.name && target.name!==target.email ? `${target.name} (${target.email})` : target.email); return json({ ok:true });
   }
   if (path==='/api/admin/activity' && method==='GET') {
@@ -399,7 +388,6 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       const b = await smallBody(req);
       if (typeof b?.name!=='string' || !b.name.trim() || b.name.length>100) return error('Credential name required (1–100 characters)');
       if (b.access!==undefined && b.access!=='read' && b.access!=='full') return error("access must be 'read' or 'full'");
-      if (await needsReauth()) return reauth();
       const id = genId(),token = genToken(),name = b.name.trim(),access = b.access==='read' ? 'read' : 'full';
       if (!(await r.credential(user.id,id,name,await sha256hex(token),access))) return error('Credential limit reached',409);
       await r.audit(user.id,'credential_create'); return json({ id,name,access,token },201);
@@ -437,7 +425,6 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
         const target = await r.account(b.userId);
         if (!target || target.role==='owner' || target.id===entry.ownerId
           || (b.permission !== null && target.status !== 'active' && target.status !== 'invited')) return error('Target must be an invited or active non-owner account');
-        if (b.permission !== null && await needsReauth()) return reauth();
         await r.grant(id,target.id,b.permission as string | null); await r.audit(user.id,'sharing_change',id,entry.title); return json({ ok:true });
       }
     }
@@ -447,7 +434,6 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       if (b.title!==undefined && (typeof b.title!=='string' || !b.title.trim() || b.title.length>300)) return error('Title must have 1–300 characters');
       if (b.ownerId!==undefined) {
         if (!admin) return error('Only instance owner may transfer artifacts',403);
-        if (await needsReauth()) return reauth();
         const target = typeof b.ownerId==='string' ? await r.account(b.ownerId) : null;
         if (!target || target.status!=='active') return error('New owner must be active');
       }

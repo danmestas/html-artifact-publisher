@@ -343,7 +343,7 @@
 <dialog id="expirationDialog" class="manage-dialog" aria-labelledby="expirationHeading">
   <form id="expirationForm">
     <div class="dialog-heading"><h2 id="expirationHeading">Expiration</h2><button type="button" class="icon" data-close aria-label="Close expiration"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
-    <p class="hint">Expiration permanently deletes the private artifact and its history when the deadline passes. Public snapshots are independent copies and are not unpublished.</p>
+    <p class="hint">When the deadline passes, the private artifact moves to the recycle bin with its links closed, and is deleted for good 30 days later unless its owner restores it. Public snapshots are independent copies and are not unpublished.</p>
     <label for="expiryMode">Expiration<select id="expiryMode"><option value="date">Expire on a date</option><option value="never">Never expires</option></select></label>
     <label for="expiryDate" id="expiryDateLabel">Date and time<input id="expiryDate" type="datetime-local"></label>
     <p id="expirationStatus" class="hint" role="status" aria-live="polite"></p>

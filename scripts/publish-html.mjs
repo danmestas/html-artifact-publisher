@@ -25,7 +25,8 @@ Usage:
   node scripts/publish-html.mjs history <url>
   node scripts/publish-html.mjs list
   node scripts/publish-html.mjs search <query> [--artifact <url>] [--limit 25] [--cursor <cursor>] [--json]
-  node scripts/publish-html.mjs delete <edit-or-plain-url>
+  node scripts/publish-html.mjs delete <edit-or-plain-url> [--forever]
+  node scripts/publish-html.mjs restore <url-or-id>   (takes an artifact out of the recycle bin)
   node scripts/publish-html.mjs expire <artifact-url> <ttl|never>
   node scripts/publish-html.mjs new-comment-link <edit-url>   (the old comment link, and any watch using it, stops working)
   node scripts/publish-html.mjs clean-link <edit-or-plain-url> [--revoke]
@@ -103,7 +104,7 @@ Links:
 // ---------------------------------------------------------------------------
 
 const args = process.argv.slice(2);
-const booleanFlags = new Set(['--clean-link', '--revoke', '--delete-local', '--json', '--copy', '--no-clipboard', '--once', '--help', '-h']);
+const booleanFlags = new Set(['--clean-link', '--revoke', '--forever', '--delete-local', '--json', '--copy', '--no-clipboard', '--once', '--help', '-h']);
 const flagsWithValues = new Set(['--icon', '--title', '--ttl', '--slug', '--message', '--notes', '--out', '--since', '--interval', '--cache', '--limit', '--cursor', '--artifact']);
 const parsedFlags = new Map();
 const positional = [];
@@ -146,7 +147,7 @@ if (hasFlag('--help') || hasFlag('-h')) {
   process.exit(0);
 }
 
-const COMMANDS = new Set(['publish', 'update', 'read', 'history', 'list', 'search', 'delete', 'expire', 'new-comment-link', 'clean-link', 'watch']);
+const COMMANDS = new Set(['publish', 'update', 'read', 'history', 'list', 'search', 'delete', 'restore', 'expire', 'new-comment-link', 'clean-link', 'watch']);
 const command = COMMANDS.has(positional[0]) ? positional.shift() : 'publish';
 
 const icon = flagValue('--icon');
@@ -480,10 +481,36 @@ async function expire() {
 
 async function remove() {
   const [rawUrl] = positional;
-  if (!rawUrl) die('usage: delete <edit-or-plain-url>');
+  if (!rawUrl) die('usage: delete <edit-or-plain-url> [--forever]');
   const link = resolveLink(rawUrl);
-  await link.art.remove();
-  if (!jsonOnly) console.log(`Deleted ${link.id}`);
+  const forever = hasFlag('--forever');
+  await link.art.remove({ forever });
+  if (jsonOnly) console.log(JSON.stringify({ id: link.id, deleted: true, forever }));
+  else console.log(forever ? `Deleted ${link.id} forever` : `Moved ${link.id} to the recycle bin. Restore it with: restore ${link.id}`);
+}
+
+async function restore() {
+  const [raw] = positional;
+  if (!raw || positional.length !== 1) die('usage: restore <url-or-id>');
+  // A binned artifact answers no link, so restore goes through the configured
+  // owner credential and the artifact id alone; a link's token is never sent.
+  const configured = new URL(env('HTML_PUBLISHER_URL'));
+  if (!['http:', 'https:'].includes(configured.protocol) || configured.username || configured.password
+    || configured.pathname !== '/' || configured.search || configured.hash) die('HTML_PUBLISHER_URL must be a bare origin');
+  let id = raw;
+  if (/^https?:/.test(raw)) {
+    const given = new URL(raw);
+    if (given.origin !== configured.origin) die('artifact origin must match HTML_PUBLISHER_URL');
+    id = /^\/[vc]\/([A-Za-z0-9_-]{1,64})$/.exec(given.pathname)?.[1] ?? '';
+  }
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) die('usage: restore <url-or-id>');
+  const response = await fetch(`${configured.origin}/api/bin/${encodeURIComponent(id)}/restore`, {
+    method: 'POST', redirect: 'error', headers: { Authorization: `Bearer ${env('HTML_PUBLISHER_TOKEN')}` },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) die(redact(data.error || `restore failed: HTTP ${response.status}`));
+  if (jsonOnly) console.log(JSON.stringify({ id: data.id, restored: true, viewerUrl: data.viewerUrl }));
+  else console.log(`Restored ${data.id}: ${data.viewerUrl}\n   Its earlier links work again.`);
 }
 
 async function newCommentLink() {
@@ -572,7 +599,7 @@ function output(result, viewerUrl) {
   }
 }
 
-const run = { publish, update, read, history, list, search, delete: remove, expire, 'new-comment-link': newCommentLink, 'clean-link': cleanLink, watch }[command];
+const run = { publish, update, read, history, list, search, delete: remove, restore, expire, 'new-comment-link': newCommentLink, 'clean-link': cleanLink, watch }[command];
 try {
   await run();
 } catch (e) {

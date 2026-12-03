@@ -484,7 +484,7 @@ test('the publisher skill is the canonical, complete lifespan policy', () => {
   assert.match(skill, /never silently guess[^.]{0,80}lifetime/i, 'refuses to guess a finite lifetime');
   assert.match(skill, /7d default[^.]{0,80}compatibility/i, 'labels the omitted-flag default as compatibility');
   assert.match(skill, /expiresAt[^.]{0,120}time zone/i, 'temporary links report a deadline with its time zone');
-  assert.match(skill, /Reaching that deadline deletes[^.]{0,80}permanently/i, 'reaching expiry deletes permanently');
+  assert.match(skill, /Reaching that deadline moves[^.]{0,60}recycle bin/i, 'reaching expiry moves the artifact to the recycle bin');
   assert.match(skill, /Clearing the deadline[^.]{0,40}keeps the artifact/i, 'clearing a deadline preserves the artifact');
   assert.match(skill, /expire[^.]{0,60}never/i, 'promotion clears the deadline with expire');
   assert.match(skill, /same artifact/i, 'promotion verifies the same artifact, not a duplicate');

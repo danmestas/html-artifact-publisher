@@ -19,7 +19,9 @@
  *   GET    /api/artifacts                    List (owner)
  *   GET    /api/artifacts/:id                Tip, title, timeline, attached responder (read)
  *   PUT    /api/artifacts/:id                New check-in; `parent` must be the tip (write)
- *   DELETE /api/artifacts/:id                Delete (write)
+ *   DELETE /api/artifacts/:id                Move to the recycle bin; ?forever=1 deletes now (write)
+ *   POST   /api/bin/:id/restore              Restore from the recycle bin (owner)
+ *   DELETE /api/bin/:id                      Delete a binned artifact forever (owner)
  *   POST   /api/artifacts/:id/comment-link   Replace the comment link; the old one stops working (write)
  *   POST   /api/artifacts/:id/clean-link     Create or replace the clean read link (write)
  *   DELETE /api/artifacts/:id/clean-link     Disable the clean read link (write)
@@ -706,8 +708,20 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
     if (method === 'DELETE') {
       if ((await stub.role(who)) !== 'write') return json({ error: 'Unauthorized' }, 401);
       if (actor.user && !canManage) return json({ error: 'Artifact owner required' }, 403);
-      await Promise.all([stub.destroy(), registry(env).remove(id)]);
-      await registry(env).audit(actor.user?.id ?? 'instance-owner', 'delete', id, entry?.title);
+      // Delete moves the page to the recycle bin, where its owner can restore
+      // it for BIN_SECONDS. ?forever=1 skips the bin and frees it now.
+      const forever = ['1', 'true'].includes(url.searchParams.get('forever') ?? '');
+      if (forever) await Promise.all([stub.destroy(), registry(env).remove(id)]);
+      else {
+        const binned = await stub.bin('deleted', actor.user?.id ?? 'instance-owner', entry?.title ?? null);
+        // Another request binned it first: one delete, one audit entry.
+        if (!binned.found) return json({ error: 'not found', code: 'not_found' }, 404);
+        // The library must stop listing it, and serving its bytes, now. If
+        // the projection failed, hide the row directly; the Repo's retry then
+        // lands the same state under its revision.
+        if (!binned.projected) await registry(env).hideBinned(id, 'deleted', binned.revision);
+      }
+      await registry(env).audit(actor.user?.id ?? 'instance-owner', forever ? 'delete_forever' : 'delete', id, entry?.title);
       return new Response(null, { status: 204, headers: { ...corsHeaders(), ...secHeaders() } });
     }
   }

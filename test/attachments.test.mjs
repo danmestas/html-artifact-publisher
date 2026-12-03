@@ -199,7 +199,7 @@ test('deleting an artifact keeps attachment bytes another artifact holds', async
   // Held already: another artifact's upload is hashed, not stored again.
   assert.deepEqual((await upload(other.a)).json, { sha256: sha, size: bytes.length, stored: false });
 
-  assert.equal((await api(`/api/artifacts/${a.id}`, { method: 'DELETE', token: a.write })).status, 204);
+  assert.equal((await api(`/api/artifacts/${a.id}?forever=1`, { method: 'DELETE', token: a.write })).status, 204);
   // The other artifact's upload still holds the bytes.
   assert.deepEqual((await upload(other.a)).json, { sha256: sha, size: bytes.length, stored: false });
 });
@@ -311,7 +311,7 @@ test('deleting an artifact deletes what was uploaded to it but never used', asyn
   assert.equal((await upload(a, attachment)).status, 201);
   const putBlob = x => api(`/api/artifacts/${x.id}/blobs/${sha256(blob)}`, { method: 'PUT', token: x.write, raw: blob, type: 'image/png' });
   assert.equal((await putBlob(a)).status, 201);
-  assert.equal((await api(`/api/artifacts/${a.id}`, { method: 'DELETE', token: a.write })).status, 204);
+  assert.equal((await api(`/api/artifacts/${a.id}?forever=1`, { method: 'DELETE', token: a.write })).status, 204);
   assert.equal((await upload(other, attachment)).json.stored, true, 'the attachment upload went with its artifact');
   assert.equal((await putBlob(other)).json.stored, true, 'the blob upload went with its artifact');
 });
@@ -359,7 +359,7 @@ test('bytes being deleted cannot be reused until the deletion is done', async ()
     assert.equal((await commit(a)).status, 200);
 
     // Deleting a, the last artifact pointing at the blob, decides to delete it, then pauses.
-    const deleting = call(`/api/artifacts/${a.id}`, { method: 'DELETE', token: a.write });
+    const deleting = call(`/api/artifacts/${a.id}?forever=1`, { method: 'DELETE', token: a.write });
     await new Promise(r => setTimeout(r, 1500));
     const during = await commit(b);
     assert.equal(during.status, 400, await during.clone().text());
@@ -430,7 +430,7 @@ async function sharedBlob(w, call) {
 test('a deletion that fails gives the bytes back', async () => {
   await withWorker({ TEST_CLEANUP_FAULT: 'throw' }, async (w, call) => {
     const { a, b, bytes, commit, put } = await sharedBlob(w, call);
-    assert.equal((await call(`/api/artifacts/${a.id}`, { method: 'DELETE', token: a.write })).status, 204);
+    assert.equal((await call(`/api/artifacts/${a.id}?forever=1`, { method: 'DELETE', token: a.write })).status, 204);
     // R2 refused the delete: the bytes are still there, and usable at once.
     const again = await put(b);
     assert.equal(again.status, 200, await again.clone().text());
@@ -444,7 +444,7 @@ test('a deletion that fails gives the bytes back', async () => {
 test('a deletion abandoned midway is finished by the next access after a while', async () => {
   await withWorker({ TEST_CLEANUP_FAULT: 'abandon', TEST_TOMBSTONE_STALE_MS: '2000' }, async (w, call) => {
     const { a, b, commit, put } = await sharedBlob(w, call);
-    assert.equal((await call(`/api/artifacts/${a.id}`, { method: 'DELETE', token: a.write })).status, 204);
+    assert.equal((await call(`/api/artifacts/${a.id}?forever=1`, { method: 'DELETE', token: a.write })).status, 204);
     assert.equal((await put(b)).status, 409, 'still being deleted');
     await new Promise(r => setTimeout(r, 2500));
     // Stale now: the next upload finishes the deletion, then stores the bytes afresh.

@@ -12,9 +12,9 @@ const $ = id => document.getElementById(id);
 const BATCH = 12;          // artifacts and publications load this many at a time: divides evenly at 4, 3 and 2 columns
 const EVENT_BATCH = 25;
 const LOGIN_MINUTES = 60;  // how long a sign-in link works; the server's LOGIN_TTL says the same
-const LIBRARY_VIEWS = ['all', 'mine', 'shared', 'starred', 'archived'];
+const LIBRARY_VIEWS = ['all', 'mine', 'shared', 'starred', 'archived', 'bin'];
 const SCOPE_VIEWS = ['all', 'mine', 'shared'];
-const LIBRARY_NAV_VIEWS = [...SCOPE_VIEWS, 'starred', 'archived'];
+const LIBRARY_NAV_VIEWS = [...SCOPE_VIEWS, 'starred', 'archived', 'bin'];
 const ADMIN_VIEWS = ['admin', 'people', 'activity'];
 const VIEWS = {
   all: ['Your artifacts', 'A place for your work, and the work shared with you.'],
@@ -22,6 +22,7 @@ const VIEWS = {
   shared: ['Shared with me', 'Work that other people have shared directly with you.'],
   starred: ['Starred artifacts', 'A personal shelf for the work you want to come back to.'],
   archived: ['Archived artifacts', 'Find archived work. Creators and the instance owner can restore it from the artifact menu.'],
+  bin: ['Recycle bin', 'Deleted and expired artifacts stay here for 30 days with their links closed. Restore one to bring it back as it was.'],
   admin: ['Every artifact', 'The complete inventory across every account, including private and archived work.'],
   people: ['People & invitations', 'Invite people to create their own library. Membership allows sign-in, not access to anyone’s artifacts.'],
   activity: ['Activity', 'Who changed artifacts, access and accounts, including automatic expiration.'],
@@ -1121,7 +1122,7 @@ async function loadPage(options = {}) {
   $('page-description').textContent = VIEWS[view][1];
   document.title = `${VIEWS[view][0]} · Artifacts`;
   // Scope is a filter on the library, so All/Mine/Shared all mark "Library".
-  const currentView = LIBRARY_NAV_VIEWS.includes(view) && view !== 'starred' && view !== 'archived' ? 'all' : view;
+  const currentView = LIBRARY_NAV_VIEWS.includes(view) && view !== 'starred' && view !== 'archived' && view !== 'bin' ? 'all' : view;
   document.querySelectorAll('.sidebar [data-view]').forEach(b => {
     if (b.dataset.view === currentView) b.setAttribute('aria-current', 'page');
     else b.removeAttribute('aria-current');
@@ -1143,6 +1144,8 @@ async function loadPage(options = {}) {
   // Archived stays one click away from the library without becoming a sixth peer.
   $('archived-link').hidden = !LIBRARY_NAV_VIEWS.includes(view);
   $('archived-link').setAttribute('aria-pressed', String(view === 'archived'));
+  $('bin-link').hidden = !LIBRARY_NAV_VIEWS.includes(view);
+  $('bin-link').setAttribute('aria-pressed', String(view === 'bin'));
   document.querySelectorAll('#scopes [data-view]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.view === view)));
   $('layout-switch').hidden = !library;
   $('filter-toggle').hidden = !inventory;
@@ -1163,7 +1166,7 @@ async function loadPage(options = {}) {
   $('expiry-filter').value = state.expiry;
   renderActiveFilters();
   $('inventory-note').hidden = !inventory;
-  $('inventory-note').textContent = `Expiration permanently deletes private content and history. Public copies remain until unpublished. Times shown in ${timeZoneName()}.`;
+  $('inventory-note').textContent = `Expiration moves an artifact to the recycle bin for 30 days, then deletes it. Public copies remain until unpublished. Times shown in ${timeZoneName()}.`;
   // The content index belongs to the owner's inventory. Leaving it stops any
   // progress polling and forgets the last line; reopening reads afresh.
   const ownerInventory = inventory && user?.role === 'owner';
@@ -1175,7 +1178,7 @@ async function loadPage(options = {}) {
   $('search').value = state.q;
   document.querySelectorAll('#status-filter [data-status]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.status === state.status)));
   document.querySelectorAll('[data-layout]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.layout === layout)));
-  const action = library && view !== 'archived' ? ['Publish artifact', openUpload] : view === 'people' ? ['Invite someone', openInvite] : view === 'credentials' ? ['Create credential', openCreateCredential] : view === 'publications' && user.role === 'owner' ? ['Clean up unpublished files', openPublicationCleanup] : null;
+  const action = library && view !== 'archived' && view !== 'bin' ? ['Publish artifact', openUpload] : view === 'people' ? ['Invite someone', openInvite] : view === 'credentials' ? ['Create credential', openCreateCredential] : view === 'publications' && user.role === 'owner' ? ['Clean up unpublished files', openPublicationCleanup] : null;
   $('page-action').hidden = !action;
   $('page-action').onclick = action ? action[1] : null;
   $('page-action').textContent = action?.[0] || '';
@@ -1334,6 +1337,11 @@ async function loadPage(options = {}) {
   }
 }
 // Session URLs never carry tokens. Ignore untrusted URL schemes/origins from metadata.
+/** A binned artifact answers no link: its title opens the recycle bin dialog. */
+function binnedLink(el, item) {
+  if (item.binnedAt) el.addEventListener('click', e => { e.preventDefault(); openManage(item); });
+  return el;
+}
 function viewerUrl(item) {
   const query = new URLSearchParams({ returnTo: location.pathname + location.search });
   return `/v/${encodeURIComponent(item.id)}?${query}`;
@@ -1450,6 +1458,10 @@ function renderArtifacts(items, inventory, append = false) {
     const list = $('content').querySelector('.artifact-grid, .artifact-list');
     if (list) { list.append(...artifactEntries(items, inventory, list.classList.contains('artifact-grid'))); loadPreviews(); return; }
   }
+  if (!items.length && state.view === 'bin' && !state.q) {
+    $('content').replaceChildren(empty('The recycle bin is empty', 'Deleted and expired artifacts you own appear here for 30 days, until you restore them or they are deleted for good.'));
+    return;
+  }
   if (!items.length && state.view === 'archived' && !state.q) {
     $('content').replaceChildren(empty('Nothing archived', 'Archived artifacts you own or can access will appear here. Creators can restore them from the artifact menu.'));
     return;
@@ -1461,7 +1473,7 @@ function renderArtifacts(items, inventory, append = false) {
     const searchEmpty = !!state.q && !inventory;
     const scope = { mine: 'Created by me', shared: 'Shared with me', starred: 'Starred', archived: 'Archived' }[state.view] || 'every artifact you can open';
     const emptyBlock = empty(filtered ? 'No matching artifacts' : inventory ? 'No artifacts in this instance' : state.view === 'starred' ? 'Keep your favorites close' : 'Your shelf is ready',
-      filtered ? (searchEmpty ? `Nothing in ${scope} matched. Search looks at titles and page content${state.view === 'archived' ? '.' : '; archived work is searched in Archived.'}` : 'Try a different search or clear your filters.') : inventory ? 'Artifacts published by members appear here, including private and archived work. Expired content is permanently deleted.' : state.view === 'starred' ? 'Click the ☆ button on any artifact to star it.' : 'Publish an HTML page and the files it uses, or find work shared with you here.');
+      filtered ? (searchEmpty ? `Nothing in ${scope} matched. Search looks at titles and page content${state.view === 'archived' ? '.' : '; archived work is searched in Archived.'}` : 'Try a different search or clear your filters.') : inventory ? 'Artifacts published by members appear here, including private and archived work. Deleted and expired artifacts move to the recycle bin for 30 days.' : state.view === 'starred' ? 'Click the ☆ button on any artifact to star it.' : 'Publish an HTML page and the files it uses, or find work shared with you here.');
     $('content').replaceChildren(emptyBlock);
     if (searchEmpty && state.view !== 'archived') emptyBlock.append(searchEmptyNote());
     return;
@@ -1504,7 +1516,7 @@ function artifactTable(items) {
 }
 function artifactTableRow(item) {
   const titleText = item.title || 'Untitled artifact';
-  const title = node('a', { className: 'artifact-title', href: viewerUrl(item), ariaLabel: titleText });
+  const title = binnedLink(node('a', { className: 'artifact-title', href: viewerUrl(item), ariaLabel: titleText }), item);
   title.dataset.libraryFocus = `artifact:${item.id}`;
   const icon = node('span', { className: 'artifact-icon', ariaHidden: 'true' });
   icon.innerHTML = iconSvg(resolveIcon(item.icon, item.title));
@@ -1520,7 +1532,7 @@ function artifactTableRow(item) {
   const summary = node('div', { className: 'table-artifact' }, node('div', { className: 'table-title-line' }, title, detail));
   const cell = (label, className, ...children) => node('td', { className }, node('span', { className: 'mobile-cell-label', textContent: label }), ...children);
   const updated = node('time', { dateTime: item.updatedAt, textContent: relativeDate(item.updatedAt), title: `${dateTimeText(item.updatedAt)} (${timeZoneName()})` });
-  const expiry = item.expiresAt ? node('time', { className: expirySoon(item.expiresAt) ? 'is-near-deadline' : '', dateTime: item.expiresAt, textContent: expiryLabel(item.expiresAt), title: `${dateTimeText(item.expiresAt)} (${timeZoneName()})` }) : node('span', { textContent: 'Never' });
+  const expiry = item.purgeAt ? node('time', { dateTime: item.purgeAt, textContent: `Deleted ${expiryLabel(item.purgeAt)}`, title: `Deleted for good ${dateTimeText(item.purgeAt)} (${timeZoneName()})` }) : item.expiresAt ? node('time', { className: expirySoon(item.expiresAt) ? 'is-near-deadline' : '', dateTime: item.expiresAt, textContent: expiryLabel(item.expiresAt), title: `${dateTimeText(item.expiresAt)} (${timeZoneName()})` }) : node('span', { textContent: 'Never' });
   const menu = button('⋯', () => openManage(item), 'icon-button artifact-menu');
   menu.setAttribute('aria-label', `${item.canManage ? 'Manage' : 'Details for'} ${item.title || 'artifact'}`);
   return node('tr', { className: `library-row${item.archived ? ' is-archived' : ''}` },
@@ -1608,7 +1620,7 @@ function artifactEntries(items, inventory, grid) {
   const cell = (label, className, ...content) => node('span', { className: `cell ${className}` }, node('span', { className: 'sr-only', textContent: label }), ...content);
   const chip = (text, kind) => node('span', { className: `chip ${kind}`, textContent: text });
   for (const item of items) {
-    const title = node('a', { className: 'artifact-title', href: viewerUrl(item), title: item.title, textContent: item.title || 'Untitled artifact' });
+    const title = binnedLink(node('a', { className: 'artifact-title', href: viewerUrl(item), title: item.title, textContent: item.title || 'Untitled artifact' }), item);
     title.dataset.libraryFocus = `artifact:${item.id}`;
     const icon = node('span', { className: 'artifact-icon', ariaHidden: 'true' });
     icon.innerHTML = iconSvg(resolveIcon(item.icon, item.title));
@@ -1635,7 +1647,7 @@ function artifactEntries(items, inventory, grid) {
     menu.setAttribute('aria-label', `${item.canManage ? 'Manage' : 'Details for'} ${item.title || 'artifact'}`);
     const entry = node('article', { className: grid ? 'artifact-card' : `artifact-row${inventory ? ' inventory-row' : ''}${item.archived ? ' is-archived' : ''}`, role: 'listitem' });
     if (grid) {
-      const preview = node('a', { className: 'artifact-preview', href: viewerUrl(item), tabIndex: -1, ariaHidden: 'true' });
+      const preview = binnedLink(node('a', { className: 'artifact-preview', href: viewerUrl(item), tabIndex: -1, ariaHidden: 'true' }), item);
       preview.dataset.id = item.id;
       entry.append(preview, node('div', { className: 'artifact-summary' }, summary, node('div', { className: 'card-actions' }, starButton(item, 'icon-button star-button'), menu)));
       if (searchDetail) entry.append(searchDetail);
@@ -1847,7 +1859,7 @@ function eventSentence(e) {
     return ['changed the expiration of ', artifact, ' (deadline not recorded)'];
   }
   const verbs = {
-    publish: ['published ', artifact], delete: ['deleted ', artifact], expired: ['expired ', artifact, ' and permanently deleted its private content and history'],
+    publish: ['published ', artifact], delete: ['deleted ', artifact], expired: ['expired ', artifact, ' and moved it to the recycle bin'], delete_forever: ['deleted forever ', artifact], bin_restore: ['restored ', artifact, ' from the recycle bin'], purged: ['purged ', artifact, ' from the recycle bin after 30 days'],
     'rotate-comment-link': ['rotated the comment link for ', artifact],
     'rotate-clean-link': ['created or rotated the clean read link for ', artifact],
     'revoke-clean-link': ['disabled the clean read link for ', artifact],
@@ -2000,7 +2012,29 @@ function confirmAction(title, text, actionName, action, danger = false, taskOpti
   openDialog(title, form);
   cancel.focus();
 }
+function openBinned(item) {
+  const details = node('dl', { className: 'details-grid' });
+  for (const [label, value] of [
+    ['Owner', mine(item) ? 'You' : item.ownerName || 'Instance owner'],
+    ['Moved to the bin', `${dateTimeText(item.binnedAt)}${item.binReason === 'expired' ? ', when its deadline passed' : ', when it was deleted'}`],
+    ['Deleted for good', dateTimeText(item.purgeAt)],
+  ]) details.append(node('dt', { textContent: label }), node('dd', { textContent: value }));
+  const actions = node('div', { className: 'manage-actions' },
+    button('Restore artifact', () => dialogTask(async () => {
+      await api(`/api/bin/${encodeURIComponent(item.id)}/restore`, { method: 'POST' });
+      notify('Artifact restored. Its earlier links work again.');
+    }), 'primary'),
+    button('Delete forever…', () => confirmAction('Delete forever?',
+      `“${item.title}”, its history and its comments will be deleted now instead of on ${dateText(item.purgeAt)}. This cannot be undone.`,
+      'Delete forever', async () => {
+        await api(`/api/bin/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+        notify('Artifact deleted forever.');
+      }, true), 'danger'));
+  openDialog(item.title || 'Untitled artifact', details, actions,
+    node('p', { className: 'explain', textContent: 'While an artifact is in the recycle bin, none of its links open. Restoring it brings back the same links, history, comments and sharing.' }));
+}
 function openManage(item) {
+  if (item.binnedAt) return openBinned(item);
   const details = node('dl', { className: 'details-grid' });
   for (const [label, value] of [
     ['Owner', mine(item) ? 'You' : item.ownerName || 'Instance owner'], ['Visibility', item.visibility === 'shared' ? 'Shared' : 'Private'],
@@ -2163,13 +2197,13 @@ async function openTransfer(item) {
 }
 function openDelete(item) {
   const form = node('form');
-  form.append(node('p', { textContent: `Permanently delete “${item.title}” and its entire history? Private source links will stop working. Independent public copies remain published; unpublish them from Published links. This cannot be undone.` }));
+  form.append(node('p', { textContent: `Move “${item.title}” to the recycle bin? Its links stop working now. You can restore it, with its history, from the recycle bin for 30 days; after that it is deleted for good. Independent public copies remain published; unpublish them from Published links.` }));
   const input = formField(form, 'Type DELETE to confirm', node('input', { id: 'delete-confirm', required: true, autocomplete: 'off', pattern: 'DELETE' }));
   const cancel = button('Cancel', () => closeDialog());
-  const confirm = submit(form, 'Permanently delete artifact', async () => {
+  const confirm = submit(form, 'Move to recycle bin', async () => {
     if (input.value !== 'DELETE') throw new Error('Type DELETE to confirm.');
     await api(`/api/artifacts/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
-    notify('Artifact deleted.');
+    notify('Artifact moved to the recycle bin.');
   }, true);
   confirm.classList.remove('full');
   form.append(node('div', { className: 'actions' }, cancel, confirm));

@@ -128,10 +128,26 @@ test('a failed projection does not outlive an artifact deleted meanwhile', async
   await withWorker({ TEST_EXPIRATION_FAULT: 'throw', TEST_EXPIRATION_RETRY_MS: '500' }, async (w, call) => {
     const a = await create(call, { title: 'Deleted' });
     assert.equal((await setExpiration(call, a, iso(seconds(3600)))).status, 202);
-    assert.equal((await call(`/api/artifacts/${a.id}`, { method: 'DELETE' })).status, 204);
+    // Deleted forever: a projection retry must not reinsert the removed row.
+    assert.equal((await call(`/api/artifacts/${a.id}?forever=1`, { method: 'DELETE' })).status, 204);
     await new Promise(r => setTimeout(r, 3000));
     assert.equal(await libraryEntry(call, a.id), undefined, 'the deleted artifact is not resurrected by a retry');
     assert.equal((await call(`/api/artifacts/${a.id}`)).status, 404);
+  });
+});
+
+test('a delete whose bin projection fails still leaves the library at once and converges', async () => {
+  await withWorker({ TEST_EXPIRATION_FAULT: 'fail-once', TEST_EXPIRATION_RETRY_MS: '500' }, async (w, call) => {
+    const a = await create(call, { title: 'Binned through a failure' });
+    assert.equal((await call(`/api/artifacts/${a.id}`, { method: 'DELETE' })).status, 204);
+    assert.equal(await libraryEntry(call, a.id), undefined, 'the library hides it before the retry lands');
+    assert.ok((await call('/api/bin')).json.artifacts.some(x => x.id === a.id), 'and the bin lists it');
+    await new Promise(r => setTimeout(r, 2000));
+    const restored = await call(`/api/bin/${a.id}/restore`, { method: 'POST' });
+    assert.equal(restored.status, 200, restored.text);
+    assert.ok(await libraryEntry(call, a.id), 'the retry did not undo the restore');
+    const events = (await call('/api/admin/activity?kind=artifacts&limit=100')).json.events.filter(e => e.artifactId === a.id);
+    assert.deepEqual(events.map(e => e.action).sort(), ['bin_restore', 'delete', 'publish'], 'one entry per change, none invented by the retry');
   });
 });
 

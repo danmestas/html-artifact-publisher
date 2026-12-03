@@ -284,7 +284,7 @@ function repoRow(id) {
     if (!String(file).endsWith('.sqlite')) continue;
     const db=new DatabaseSync(join(state,String(file)));
     try {
-      const row=db.prepare('SELECT expires_at FROM _artifact WHERE id=?').all(id)[0];
+      const row=db.prepare('SELECT expires_at, binned_at FROM _artifact WHERE id=?').all(id)[0];
       if (row) return row;
     } catch { /* another Durable Object's database has no _artifact table */ }
     finally { db.close(); }
@@ -625,7 +625,8 @@ test('an expiration set through manage actually deletes the artifact when it pas
   assert.equal(live,false,'an artifact given an expiration through manage is gone after it');
   assert.equal(controlLive,false,'the creation-time control is gone too');
   assert.ok(!(await api('/api/library?view=mine',auth)).json.artifacts.some(a=>a.id===never.id||a.id===control.id),'the library no longer lists either');
-  assert.throws(()=>repoRow(never.id),/Repo database row not found/,'the repository row was destroyed, not just hidden');
+  // Expiry moves the page to the recycle bin; its repository stays until the purge.
+  assert.notEqual(repoRow(never.id).binned_at,null,'the repository is in the recycle bin');
 });
 
 test('legacy owner migration, account-filtered old listing, pagination and revocation isolate grants',async()=>{

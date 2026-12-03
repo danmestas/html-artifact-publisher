@@ -62,6 +62,13 @@ for good. Until then its owner can bring it back unchanged with
 `restore <url-or-id>` (or from the library's Recycle bin). Clearing the
 deadline, by contrast, keeps the artifact: it does not delete anything.
 
+An artifact kept with no deadline can go dormant: when nobody has used it for
+60 days and its project has gone quiet too, the server packs it away. Its links
+keep working and show the newest version, read-only. An `update`, a comment
+through the comment link, or Wake in the library brings it back with its full
+history and discussion. Reading never wakes it, and `fossil clone`/`sync` is
+refused until it wakes.
+
 If a temporary artifact later needs to be shared, promote it instead of
 publishing again. Clear the deadline with the existing `expire` command
 (`expire "$ARTIFACT_URL" never`), which needs the artifact creator's or instance

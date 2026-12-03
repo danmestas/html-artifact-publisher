@@ -4044,6 +4044,13 @@ async function reload(show) {
     return false;
   }
   setArtifactFavicon(resolveIcon(info.icon, info.title));
+  // Shown once per load: a dormant page reads normally, and the first edit or comment wakes it.
+  if (info.dormant && !reload.toldDormant) {
+    reload.toldDormant = true;
+    notice(info.role === 'write' || info.role === 'comment'
+      ? 'This page is dormant: it shows its newest version, without past comments. An edit or a comment wakes it.'
+      : 'This page is dormant: it shows its newest version, read-only.');
+  }
   if (show) {
     shown = await art.bundle(link.at);
     await fetchTextBlobs(shown);

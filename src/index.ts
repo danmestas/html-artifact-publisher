@@ -642,12 +642,13 @@ interface UpdateBody {
  */
 async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id: string, rest: string): Promise<Response> {
   const response = await artifactRequest(req, env, ctx, id, rest);
-  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS' && response.ok) {
+  // A delete is not work on the page: it is going to the recycle bin.
+  if (!['GET', 'HEAD', 'OPTIONS', 'DELETE'].includes(req.method) && response.ok) {
     ctx.waitUntil((async () => {
       const actor = await identity(req, env);
       const role = actor.user ? 'account' : await repo(env, id).role(await artifactCaller(req, env, id));
       if (role === 'account' || role === 'comment' || role === 'write') await registry(env).used(id);
-    })().catch(() => { /* a missed stamp only delays nothing; the next use records it */ }));
+    })().catch(() => { /* A missed stamp is recorded by the page's next use. */ }));
   }
   return response;
 }

@@ -180,17 +180,20 @@ function env(name) {
  * The repository a page belongs to: --project, else this folder's git origin
  * reduced to owner/name. None outside a repository, or with no origin.
  */
-function projectField() {
+function projectField(inputPath) {
+  const valid = p => /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(p) && !p.includes('..');
   const given = flagValue('--project');
   if (given !== undefined) {
-    if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(given)) die('invalid --project: use owner/name', 2);
+    if (!valid(given)) die('invalid --project: use owner/name', 2);
     return { project: given };
   }
-  const r = spawnSync('git', ['remote', 'get-url', 'origin'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  // The repository the page lives in, not the one the command happens to run from.
+  const cwd = statSync(inputPath).isDirectory() ? inputPath : dirname(inputPath);
+  const r = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   const remote = r.status === 0 ? r.stdout.trim() : '';
   const m = /[:/]([^/:]+)\/([^/]+?)(?:\.git)?\/?$/.exec(remote);
   const project = m ? `${m[1]}/${m[2]}` : '';
-  return /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(project) ? { project } : {};
+  return valid(project) ? { project } : {};
 }
 
 function parseTtl(raw) {
@@ -310,7 +313,7 @@ async function publish() {
     message: flagValue('--message') ?? `Publish ${sourceName}`,
     ttlSeconds: parseTtl(rawTtl ?? 'never'),
     slug: flagValue('--slug'),
-    ...projectField(),
+    ...projectField(filePath),
     cleanLink: hasFlag('--clean-link'),
   });
   output({
@@ -382,7 +385,7 @@ async function update() {
   let result;
   try {
     result = await link.art.publish(tip, files, flagValue('--message') ?? `Update ${basename(filePath)}`, {
-      title: flagValue('--title'), user, icon, ...projectField(),
+      title: flagValue('--title'), user, icon, ...projectField(filePath),
     });
   } catch (e) {
     if (e instanceof ConflictError) die(`${e.message}. Nothing was saved.`, 3);

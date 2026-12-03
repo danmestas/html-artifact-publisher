@@ -162,7 +162,11 @@ async function libraryResults(req: Request, env: Env, user: Account | null, admi
       createdAt:isoOrNull(e.createdAt),updatedAt:isoOrNull(e.updatedAt),expiresAt:isoOrNull(e.expiresAt),viewerUrl:`${url.origin}/v/${e.slug ?? e.id}`};
     if (scope.artifactPermission) return {...document,permission:scope.artifactPermission,canManage:false};
     const binned = e.binnedAt == null ? {} : {binnedAt:isoOrNull(e.binnedAt),purgeAt:isoOrNull(e.binnedAt + binSeconds(env))};
-    return {...e,...document,...binned,lastUsedAt:isoOrNull(e.lastUsedAt ?? null),project:e.project ?? null};
+    // Lifecycle signals are the manager's: a grantee must not learn the
+    // repository a page came from, or when its owner last used it.
+    const { lastUsedAt, project, ...shared } = e;
+    const signals = e.canManage ? {lastUsedAt:isoOrNull(lastUsedAt ?? null),project:project ?? null} : {};
+    return {...shared,...document,...binned,...signals};
   });
   return json({...result,artifacts,nextCursor:result.nextCursor && cursorKind ? JSON.stringify([cursorKind,queryKey,result.nextCursor]) : result.nextCursor});
 }

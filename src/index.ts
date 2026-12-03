@@ -547,7 +547,7 @@ interface CreateBody {
 }
 
 /** A project names the repository a page came from (owner/name); anything else is refused. */
-const validProject = (p: unknown): p is string | null | undefined => p == null || (typeof p === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(p));
+const validProject = (p: unknown): p is string | null | undefined => p == null || (typeof p === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(p) && !p.includes('..'));
 const PROJECT_ERROR = 'project must be 1-200 characters: letters, digits, dot, underscore, slash and hyphen';
 
 async function handleCreate(req: Request, env: Env): Promise<Response> {
@@ -634,7 +634,25 @@ interface UpdateBody {
   project?: string | null;
 }
 
+/**
+ * Every successful change made with comment or edit authority, or by a
+ * signed-in account, is a use of the page: an update, a comment, saved page
+ * data, an attachment, a rename. Read-link guests' comments are not, so an
+ * anonymous reader cannot keep a page from going quiet.
+ */
 async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id: string, rest: string): Promise<Response> {
+  const response = await artifactRequest(req, env, ctx, id, rest);
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS' && response.ok) {
+    ctx.waitUntil((async () => {
+      const actor = await identity(req, env);
+      const role = actor.user ? 'account' : await repo(env, id).role(await artifactCaller(req, env, id));
+      if (role === 'account' || role === 'comment' || role === 'write') await registry(env).used(id);
+    })().catch(() => { /* a missed stamp only delays nothing; the next use records it */ }));
+  }
+  return response;
+}
+
+async function artifactRequest(req: Request, env: Env, ctx: ExecutionContext, id: string, rest: string): Promise<Response> {
   const who = await artifactCaller(req, env, id);
   const actor = await identity(req, env);
   const entry = await registry(env).get(id);
@@ -901,8 +919,6 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
     if (!r.ok || !r.result) return reply(r);
     const { discussion, author, ...result } = r.result;
     if (!discussion) wakeOnTicket(env, ctx, id, result.ticketUuid, result.artifact, author, ticketKind(!change.ticketUuid, change.fields));
-    // Any comment, from an account or through a comment link, is a use.
-    ctx.waitUntil(registry(env).used(id));
     return json(result, change.ticketUuid ? 200 : 201);
   }
   const attachments = await handleAttachments(req, env, id, rest, who, actor);
@@ -969,6 +985,8 @@ async function handleSync(req: Request, env: Env, ctx: ExecutionContext, id: str
   // Anything that failed was rolled back; tell the client so it stops.
   if (!r.ok || !r.result) return errorReply(r.error ?? 'sync failed');
   for (const t of r.result.tickets ?? []) wakeOnTicket(env, ctx, id, t.ticket, t.change, t.author, t.kind);
+  // A push that stored something is work on the page; clones and pulls are not.
+  if (r.result.stored) ctx.waitUntil(registry(env).used(id));
   return new Response(b64decode(r.result.data), { headers: { 'Content-Type': 'application/x-fossil', 'Cache-Control': 'no-store' } });
 }
 

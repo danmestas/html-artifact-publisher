@@ -492,7 +492,7 @@ Public URLs use the separate `PUBLIC_ORIGIN`: `GET /:publicationId/` serves the 
 | Request body | 10 MB | `MAX_PAYLOAD_BYTES` |
 | Attachment uploads per artifact | 200 MB | `MAX_ATTACHMENT_BYTES`: the R2 bytes its current attachments name, plus uploads not yet attached |
 | Attachments per artifact | 100 | `MAX_ATTACHMENTS`: current attachments across all its threads; replacing one by name adds none |
-| Default / max TTL | 7 days / 30 days, or `--ttl never` | `DEFAULT_TTL_SECONDS`, `MAX_TTL_SECONDS`; expiry is a Durable Object alarm |
+| Default / max TTL | kept (no deadline) / 30 days, or `--ttl never` | `DEFAULT_TTL_SECONDS` (0 keeps), `MAX_TTL_SECONDS`; expiry moves to the recycle bin through a Durable Object alarm |
 | Discussion page work | At most 32 candidate threads and 512 KiB expanded ticket history per request; 2 MiB serialized cohort | Cursor continues from the last scanned candidate, including pages with no search matches. Histories are not silently truncated |
 | One discussion history | 512 KiB expanded history / 4,096 immutable changes | Oversized histories return explicit `413 discussion_too_large`, not partial message or correction history; per-thread history pagination is not provided in this build |
 | Repository | 10 GB | Per Durable Object |

@@ -395,7 +395,7 @@ export class Repo extends DurableObject<Env> {
    * the request stored artifacts (a push), the result also lists the ticket
    * changes among them, so the Worker can wake for each.
    */
-  async sync(body: Uint8Array, cookie: string): Promise<FossilReply<{ data: string; tickets?: PushedTicket[] }>> {
+  async sync(body: Uint8Array, cookie: string): Promise<FossilReply<{ data: string; stored?: boolean; tickets?: PushedTicket[] }>> {
     this.ensureTable();
     if (!this.meta()) return { error: 'not found', code: 'not_found' };
     return this.contentChange(async () => {
@@ -412,7 +412,8 @@ export class Repo extends DurableObject<Env> {
       });
       // Capture arrivals before any projection await; only these wake the Worker.
       const result = r.ok && r.result && before && version !== null
-        ? {...r,result:{...r.result,tickets:this.ticketsSince(before)}} : r;
+        ? {...r,result:{...r.result,stored:true,tickets:this.ticketsSince(before)}}
+        : r.ok && r.result && version !== null ? {...r,result:{...r.result,stored:true}} : r;
       const defer = (this.env as unknown as Record<string,string | undefined>).TEST_NATIVE_SEARCH_FAULT === 'defer-projection-and-fail-alarm-once';
       try {
         let failAlarm = false;

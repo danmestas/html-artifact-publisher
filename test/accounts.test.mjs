@@ -666,3 +666,43 @@ test('an account sets its own display name, and it shows as the owner name',asyn
   assert.ok(library.json.artifacts.some(i=>i.ownerName==='Dan Owner'),library.text);
   assert.equal((await api('/api/auth/logout',{method:'POST',cookie:owner.cookie})).status,200);
 });
+
+test('a read-only credential lets an agent read pages shared with its account, and change nothing',async()=>{
+  const owner=await login('owner@example.com'), reader=await invite(owner,'agent-reader@example.com');
+  assert.equal((await api('/api/credentials',{method:'POST',cookie:reader.cookie,body:{name:'Agent',access:'admin'}})).status,400);
+  const made=await api('/api/credentials',{method:'POST',cookie:reader.cookie,body:{name:'Remote agent',access:'read'}});
+  assert.equal(made.status,201,made.text); assert.equal(made.json.access,'read');
+  const token=made.json.token;
+  assert.ok((await api('/api/credentials',{cookie:reader.cookie})).json.credentials.some(c=>c.name==='Remote agent' && c.access==='read'));
+  const page=await create({cookie:owner.cookie});
+  const files=`/api/artifacts/${page.id}/files/index.html`;
+  assert.equal((await api(files,{bearer:token,origin:null})).status,404);
+  assert.equal((await api(`/api/artifacts/${page.id}/sharing`,{method:'PUT',cookie:owner.cookie,body:{userId:reader.user.id,permission:'write'}})).status,200);
+  const read=await api(files,{bearer:token,origin:null});
+  assert.equal(read.status,200,read.text); assert.equal(read.text,'<h1>Private</h1>');
+  assert.ok((await api('/api/library',{bearer:token,origin:null})).json.artifacts.some(a=>a.id===page.id));
+  // Link tokens would let the agent comment or edit outside the gate, so it gets none.
+  const info=await api(`/api/artifacts/${page.id}`,{bearer:token,origin:null});
+  assert.equal(info.status,200,info.text);
+  for (const key of ['readToken','commentToken','cleanToken']) assert.ok(!(key in info.json),key);
+  const ownerReader=await api('/api/credentials',{method:'POST',cookie:owner.cookie,body:{name:'Owner agent',access:'read'}});
+  const ownerInfo=await api(`/api/artifacts/${page.id}`,{bearer:ownerReader.json.token,origin:null});
+  assert.equal(ownerInfo.status,200,ownerInfo.text);
+  for (const key of ['readToken','commentToken','cleanToken']) assert.ok(!(key in ownerInfo.json),key);
+  assert.ok('readToken' in (await api(`/api/artifacts/${page.id}`,{cookie:owner.cookie})).json);
+  // Granted write, but the credential is read-only: every write is refused before it runs.
+  for (const [path,method,body] of [[`/api/artifacts/${page.id}`,'PUT',{files:{'index.html':'eA=='}}],['/api/artifacts','POST',{files:{'index.html':'eA=='}}],['/api/session','PATCH',{name:'Agent'}],['/api/credentials','POST',{name:'More'}],[`/api/artifacts/${page.id}/tickets`,'POST',{title:'x',body:'y'}]]) {
+    const r=await api(path,{method,bearer:token,origin:null,body});
+    assert.equal(r.status,403,`${method} ${path}: ${r.text}`); assert.equal(r.json.code,'read_only_credential');
+  }
+  assert.equal((await api(files,{cookie:owner.cookie})).text,'<h1>Private</h1>');
+  // A full credential is unaffected.
+  const full=await api('/api/credentials',{method:'POST',cookie:reader.cookie,body:{name:'Laptop'}});
+  assert.equal(full.json.access,'full');
+  assert.equal((await api('/api/artifacts',{method:'POST',bearer:full.json.token,origin:null,body:{title:'Full',ttlSeconds:null,files:{'index.html':'eA=='}}})).status,201);
+  // The viewer shell tells fetch tools how to read the page.
+  const shell=await fetch(`${base}/v/${page.id}`).then(r=>r.text());
+  assert.match(shell,/id="agent-access"/);
+  assert.ok(shell.includes(`/api/artifacts/${page.id}/files/index.html`));
+  assert.ok(!(await fetch(`${base}/c/${page.id}`).then(r=>r.text())).includes('agent-access'));
+});

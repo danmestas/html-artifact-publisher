@@ -398,10 +398,11 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
     if (method==='POST') {
       const b = await smallBody(req);
       if (typeof b?.name!=='string' || !b.name.trim() || b.name.length>100) return error('Credential name required (1–100 characters)');
+      if (b.access!==undefined && b.access!=='read' && b.access!=='full') return error("access must be 'read' or 'full'");
       if (await needsReauth()) return reauth();
-      const id = genId(),token = genToken(),name = b.name.trim();
-      if (!(await r.credential(user.id,id,name,await sha256hex(token)))) return error('Credential limit reached',409);
-      await r.audit(user.id,'credential_create'); return json({ id,name,token },201);
+      const id = genId(),token = genToken(),name = b.name.trim(),access = b.access==='read' ? 'read' : 'full';
+      if (!(await r.credential(user.id,id,name,await sha256hex(token),access))) return error('Credential limit reached',409);
+      await r.audit(user.id,'credential_create'); return json({ id,name,access,token },201);
     }
   }
   const credential = /^\/api\/credentials\/([A-Za-z0-9_-]{1,64})$/.exec(path);

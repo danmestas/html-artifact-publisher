@@ -763,13 +763,18 @@ async function artifactRequest(req: Request, env: Env, ctx: ExecutionContext, id
       }
       const r = (await stub.op(who, { op: 'info' })) as FossilReply<Record<string, unknown>>;
       if (!r.ok) return reply(r);
+      const readOnly = actor.user?.credential_access === 'read';
       // A named account opening the page is a use; anonymous link holders are not.
       if (actor.user) ctx.waitUntil(registry(env).used(id));
       const [meta, readToken, commentToken, cleanToken, flag] = await Promise.all([
         stub.info(),
         // Only a Registry-authorized manager may retrieve the reusable read
         // link through account access. Named editors/readers keep their grants.
-        stub.readToken(canManage ? { owner: true, token: '' } : who), stub.commentToken(who), stub.cleanToken(who),
+        // A read-only credential gets no link tokens: any of them would let its agent
+        // write (comment as a guest or editor) outside the read-only gate.
+        readOnly ? null : stub.readToken(canManage ? { owner: true, token: '' } : who),
+        readOnly ? null : stub.commentToken(who),
+        readOnly ? null : stub.cleanToken(who),
         stub.op(who, { op: 'uvGet', name: ATTACHED_FILE }) as Promise<FossilReply<{ data: string | null }>>,
       ]);
       return json({
@@ -1095,6 +1100,25 @@ async function errorReply(message: string): Promise<Response> {
  * fresh CSP nonce. The page renders in a sandboxed blob: iframe that inherits
  * this CSP: only nonce-stamped scripts and styles run, nothing connects out.
  */
+/**
+ * The viewer needs JavaScript and keeps its access key after "#", which fetch
+ * tools never send. This note, present in the raw HTML and to screen readers
+ * and browser agents, tells an agent how to read the page instead.
+ */
+function agentNote(origin: string, key: string): string {
+  const escape = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+  const files = escape(`${origin}/api/artifacts/${encodeURIComponent(key)}/files/index.html`);
+  return `<section id="agent-access" class="sr-only" aria-label="For AI agents and scripts">
+<h2>For AI agents and scripts</h2>
+<p>This page loads with JavaScript, and its access key (the part of a link after #) is never sent to the server, so a plain fetch of this address sees only this note. To read the page's HTML:</p>
+<ul>
+<li>As a person it is shared with: GET ${files} with the header "Authorization: Bearer &lt;personal API credential&gt;". The person creates the credential in the library under their account menu, API credentials; a read-only one is enough.</li>
+<li>With a link that ends in #&lt;64 hex characters&gt;: GET the same URL with the header "Authorization: Token &lt;those 64 characters&gt;".</li>
+</ul>
+<p>Without either, the page needs a person to sign in. More: ${escape(origin)}/llms.txt</p>
+</section>`;
+}
+
 async function handleViewer(req: Request, env: Env, assetPath = '/viewer', prefix = '/v/'): Promise<Response> {
   const url = new URL(req.url);
   const clean = prefix === '/c/';
@@ -1139,6 +1163,7 @@ async function handleViewer(req: Request, env: Env, assetPath = '/viewer', prefi
     .on('meta[name="artifact-nonce"]', { element: el => void el.setAttribute('content', nonce) })
     .on('title', { element: el => void el.setInnerContent(title) })
     .on('head', { element: el => void el.append(`${metadata}\n<link rel="icon" type="image/svg+xml" href="${escape(favicon)}">`, { html: true }) })
+    .on('body', { element: el => void el.prepend(clean ? '' : agentNote(origin, key), { html: true }) })
     .transform(shell);
   return new Response(req.method === 'HEAD' ? null : page.body, {
     headers: {
@@ -1182,6 +1207,12 @@ export default {
     if (method === 'GET' && path === '/healthz') return json({ status: 'ok', ts: Date.now() });
 
     if (path.startsWith('/api/') && !csrf(req)) return json({ error: 'Matching Origin required' }, 403);
+    // A read-only credential may read anything its account can, and change nothing.
+    // The one GET that hands out link tokens (artifact info) withholds them from it.
+    if (!['GET', 'HEAD'].includes(method) && (req.headers.get('Authorization') ?? '').startsWith('Bearer ')
+      && (await identity(req, env)).user?.credential_access === 'read') {
+      return json({ error: 'This credential is read-only. Create a full-access credential to publish or change things.', code: 'read_only_credential' }, 403);
+    }
     const accountResponse = await accountRoutes(req, env);
     if (accountResponse) return accountResponse;
     const publicationResponse = await publicationRoutes(req, env);

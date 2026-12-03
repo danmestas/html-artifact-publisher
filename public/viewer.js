@@ -55,14 +55,6 @@ function signinDestination() {
 let contentFailed = false;
 let failureMessage = '';
 let failureStatus = 0;
-let reauthNeeded = false; // a security change was refused for freshness, not for access
-// The same destination, plus an explicit request for fresh proof. /login must
-// not forward an existing session when reauth=1 is present.
-function reauthUrl() {
-  const url = new URL(signinUrl(signinDestination()), location.origin);
-  url.searchParams.set('reauth', '1');
-  return url.pathname + url.search;
-}
 // A signed-out reader with no capability link and a missing artifact is the
 // ordinary "open it from your library" case, not a broken link. Lead with a
 // neutral sign-in entry and say nothing about whether the artifact exists.
@@ -73,12 +65,7 @@ function paintSignin() {
   // A confirmed account sees its own navigation instead of a sign-in prompt.
   const signedOut = accountId === '';
   const destination = signinUrl(signinDestination());
-  // A refused security change offers an explicit fresh sign-in even though the
-  // account is still signed in. Drafts and this page stay where they are.
-  $('reauthAction').hidden = !reauthNeeded;
-  if (reauthNeeded) $('reauthAction').href = reauthUrl();
-  // One account action at a time: the fresh sign-in covers the signed-out case too.
-  $('signinAction').hidden = !signedOut || reauthNeeded;
+  $('signinAction').hidden = !signedOut;
   if (signedOut) $('signinAction').href = destination;
   const neutral = neutralEntry();
   // The prompt is for the tokenless entry only; a capability link that fails
@@ -94,16 +81,10 @@ function paintSignin() {
     $('msg').className = neutral ? '' : 'err';
   }
 }
-/** Say clearly that a gated write changed nothing and needs a fresh sign-in. */
-function requestFreshSignin() {
-  reauthNeeded = true;
-  paintSignin();
-  notice('Sign in again to confirm this change. Nothing was changed.');
-}
 // A new tab keeps this page and its drafts; noopener means it cannot reach back
 // into this document's state, and nothing about the link is handed to it.
-$('signinAction').target = $('shellSignin').target = $('reauthAction').target = '_blank';
-$('signinAction').rel = $('shellSignin').rel = $('reauthAction').rel = 'noopener';
+$('signinAction').target = $('shellSignin').target = '_blank';
+$('signinAction').rel = $('shellSignin').rel = 'noopener';
 
 
 // Token links keep their original syntax. Session-only links may use #@<check-in>
@@ -1749,9 +1730,6 @@ try {
   signinChannel.addEventListener('message', event => {
     if (event.data?.type !== 'signed-in') return;
     revalidateAccount();
-    // This page cannot prove the cookie is fresh, only that it changed. The
-    // prompt stays until a gated write itself succeeds.
-    if (reauthNeeded && !$('shareMenu').hidden) notice('Signed in again in another tab. Retry the change you were making.');
   });
 } catch { /* no BroadcastChannel: focus and polling still revalidate */ }
 // A page restored from the back/forward cache may hide a sign-out that happened
@@ -2662,7 +2640,7 @@ async function manageRequest(path, { method = 'GET', body, allowWrite = false } 
   // Reads may use the page's last confirmed identity; a write revalidates it
   // first so a restored page cannot change an artifact after sign-out.
   if (method !== 'GET' && !(await managementAuthorization({ allowWrite }))) {
-    throw new Error('Sign in again to manage this artifact.');
+    throw new Error('Sign in to manage this artifact.');
   }
   const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
   const response = await fetch(path, {
@@ -2670,32 +2648,8 @@ async function manageRequest(path, { method = 'GET', body, allowWrite = false } 
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const detail = response.status === 204 ? null : await response.json().catch(() => null);
-  if (detail?.reauthRequired === true) {
-    // The server changed nothing: the session is alive but too old to increase
-    // access. Offer a deliberate fresh sign-in; the write is never retried here.
-    requestFreshSignin();
-    const error = new Error(detail.error || 'Sign in again to confirm this change. Nothing was changed.');
-    error.reauthRequired = true;
-    throw error;
-  }
   if (!response.ok) throw new Error(typeof detail?.error === 'string' ? detail.error : `Request failed (HTTP ${response.status}).`);
-  // Only an authority-increasing action that the server accepted proves fresh
-  // auth. An ungated write (rename, revoke, archive) succeeds on an old session
-  // too, so it must not quietly clear the prompt.
-  if (reauthNeeded && isGatedWrite(path, method, body)) clearReauth();
   return detail;
-}
-/** The writes the server gates behind fresh authentication. */
-function isGatedWrite(path, method, body) {
-  if (method === 'GET' || method === 'DELETE') return false;
-  if (/\/sharing$/.test(path)) return body?.permission !== null && body?.permission !== undefined;
-  if (/\/guests\/[^/]+\/upgrade$/.test(path)) return true;
-  if (/\/manage$/.test(path)) return typeof body?.ownerId === 'string' && !!body.ownerId;
-  return false;
-}
-function clearReauth() {
-  reauthNeeded = false;
-  paintSignin();
 }
 const managePath = suffix => `/api/artifacts/${encodeURIComponent(art.id)}/${suffix}`;
 
@@ -2888,7 +2842,7 @@ async function loadPeople(refetch = false) {
   let ok = false;
   try {
     // People are account data: confirm the cookie still owns this page first.
-    if (!(await confirmAccount({ fresh: true }))) throw new Error('Sign in again to see who has access.');
+    if (!(await confirmAccount({ fresh: true }))) throw new Error('Sign in to see who has access.');
     if (!stillCurrent(epoch, owner)) return false; // a newer identity owns this panel now
     const next = await manageRequest(managePath('sharing'));
     if (!stillCurrent(epoch, owner)) return false;
@@ -3326,7 +3280,7 @@ async function publicationRequest(path, { method = 'GET', body } = {}) {
   // does for sharing; a capability token in the link grants nothing here. A
   // write revalidates the account, so a stale page publishes nothing.
   if (method !== 'GET' && !(await managementAuthorization())) {
-    throw new Error('Sign in again to manage public snapshots.');
+    throw new Error('Sign in to manage public snapshots.');
   }
   const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
   const response = await fetch(path, {
@@ -3335,16 +3289,8 @@ async function publicationRequest(path, { method = 'GET', body } = {}) {
   });
   if (!response.ok) {
     const detail = await response.json().catch(() => null);
-    if (detail?.reauthRequired === true) {
-      requestFreshSignin();
-      const error = new Error(detail.error || 'Sign in again to confirm this change. Nothing was changed.');
-      error.reauthRequired = true;
-      throw error;
-    }
     throw new Error(typeof detail?.error === 'string' ? detail.error : `Publication request failed (HTTP ${response.status}).`);
   }
-  // Publishing is not a gated action, so a success says nothing about full
-  // freshness. The prompt stays until a gated write or sign-in itself succeeds.
   return response.status === 204 ? null : response.json();
 }
 

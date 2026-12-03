@@ -1859,7 +1859,7 @@ function eventSentence(e) {
     return ['changed the expiration of ', artifact, ' (deadline not recorded)'];
   }
   const verbs = {
-    publish: ['published ', artifact], delete: ['deleted ', artifact], expired: ['expired ', artifact, ' and moved it to the recycle bin'], delete_forever: ['deleted forever ', artifact], bin_restore: ['restored ', artifact, ' from the recycle bin'], purged: ['purged ', artifact, ' from the recycle bin after 30 days'],
+    publish: ['published ', artifact], delete: ['deleted ', artifact], expired: ['expired ', artifact, ' and moved it to the recycle bin'], delete_forever: ['deleted forever ', artifact], bin_restore: ['restored ', artifact, ' from the recycle bin'], dormant: ['made ', artifact, ' dormant after it went quiet'], woke: ['woke ', artifact], wake_failed: ['could not wake ', artifact, ': its archive did not restore'], dormancy_report: ['ran the dormancy pass'], purged: ['purged ', artifact, ' from the recycle bin after 30 days'],
     'rotate-comment-link': ['rotated the comment link for ', artifact],
     'rotate-clean-link': ['created or rotated the clean read link for ', artifact],
     'revoke-clean-link': ['disabled the clean read link for ', artifact],
@@ -2039,7 +2039,7 @@ function openManage(item) {
   for (const [label, value] of [
     ['Owner', mine(item) ? 'You' : item.ownerName || 'Instance owner'], ['Visibility', item.visibility === 'shared' ? 'Shared' : 'Private'],
     // Your own access is only news when the artifact is someone else's.
-    ...(item.canManage ? [] : [['Access', item.permission === 'write' ? 'Can edit' : 'Can view']]), ['Status', item.archived ? 'Archived' : 'Active'],
+    ...(item.canManage ? [] : [['Access', item.permission === 'write' ? 'Can edit' : 'Can view']]), ['Status', item.dormantAt ? 'Dormant, read-only until its next edit or comment' : item.archived ? 'Archived' : 'Active'],
     ['Updated', dateText(item.updatedAt)], ['Created', dateText(item.createdAt)],
     ['Expires', item.expiresAt ? dateTimeText(item.expiresAt) : 'Does not expire'],
   ]) details.append(node('dt', { textContent: label }), node('dd', { textContent: value }));
@@ -2058,6 +2058,10 @@ function openManage(item) {
           await api(`/api/artifacts/${encodeURIComponent(item.id)}/manage`, { method: 'PATCH', body: { archived: !item.archived } });
           notify(item.archived ? 'Artifact restored.' : 'Artifact archived.');
         })));
+    if (item.dormantAt) actions.append(button('Wake artifact', () => dialogTask(async () => {
+      await api(`/api/artifacts/${encodeURIComponent(item.id)}/wake`, { method: 'POST' });
+      notify('Artifact awake. Its history and comments are back.');
+    })));
     if (user.role === 'owner') actions.append(button('Transfer ownership', () => openTransfer(item)));
     actions.append(button('Delete artifact…', () => openDelete(item), 'danger'));
   }

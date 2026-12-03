@@ -197,6 +197,11 @@ instance bearer); an edit link alone cannot change expiration. JSON output inclu
 was accepted but its library projection is still retrying). `never` clears the deadline
 and keeps the artifact; reaching an unexpired deadline moves the artifact to the 30-day recycle bin.
 
+An artifact with no deadline goes dormant after 60 days without use, once its project has
+also gone quiet: its links keep showing the newest version, read-only, and an update, a
+comment through the comment link, or Wake in the library restores it with its history and
+discussion. Reading never wakes it; Fossil clone and sync are refused while it sleeps.
+
 ## Search remotely
 
 Use `node scripts/publish-html.mjs search 'five big' --json` with the existing

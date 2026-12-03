@@ -18,9 +18,11 @@ export interface Entry {
   lastUsedAt?: number | null;
   /** The repository the page was published from, as owner/name. */
   project?: string | null;
+  /** Set while the page is dormant: its storage is archived and its links serve a read-only view. */
+  dormantAt?: number | null;
 }
 export type Account = { id: string; email: string; name: string; role: 'owner' | 'member'; status: 'active' | 'invited' | 'disabled'; created_at?: number | null; signed_in_at?: number | null };
-type Row = { id: string; slug: string | null; title: string; created_at: number; updated_at: number; expires_at: number | null; tip: string; owner_id: string | null; archived: number; icon: string; binned_at?: number | null; bin_reason?: string | null; last_used_at?: number | null; project?: string | null };
+type Row = { id: string; slug: string | null; title: string; created_at: number; updated_at: number; expires_at: number | null; tip: string; owner_id: string | null; archived: number; icon: string; binned_at?: number | null; bin_reason?: string | null; last_used_at?: number | null; project?: string | null; dormant_at?: number | null; dormant_hashes?: string | null };
 const now = () => Math.floor(Date.now() / 1000);
 /** How long a sign-in link works, in seconds. The mail and the sign-in page state the same figure. */
 export const LOGIN_TTL = 3600;
@@ -133,6 +135,9 @@ export class Registry extends DurableObject<Env> {
     }
     if (!cols.some(c => c.name === 'project')) sql.exec('ALTER TABLE artifacts ADD COLUMN project TEXT');
     sql.exec('CREATE INDEX IF NOT EXISTS artifacts_project ON artifacts(project,updated_at)');
+    // Dormancy: when the page went dormant, and its link hashes while its Repo holds nothing.
+    if (!cols.some(c => c.name === 'dormant_at')) sql.exec('ALTER TABLE artifacts ADD COLUMN dormant_at INTEGER');
+    if (!cols.some(c => c.name === 'dormant_hashes')) sql.exec('ALTER TABLE artifacts ADD COLUMN dormant_hashes TEXT');
     sql.exec(`CREATE INDEX IF NOT EXISTS artifacts_name_order ON artifacts(title COLLATE NOCASE,id);
       CREATE INDEX IF NOT EXISTS artifacts_library_order ON artifacts(updated_at DESC,id DESC);
       CREATE INDEX IF NOT EXISTS artifacts_owner ON artifacts(owner_id,archived,updated_at DESC,id DESC);
@@ -796,6 +801,47 @@ export class Registry extends DurableObject<Env> {
     // projected meanwhile must not be hidden again.
     this.ctx.storage.sql.exec('UPDATE artifacts SET binned_at=?, bin_reason=? WHERE id=? AND binned_at IS NULL AND expiration_revision < ?',now(),reason,id,revision);
   }
+  /**
+   * Live pages quiet on both signals: no named use for `quiet` seconds, and no
+   * publish or update of any page in the same project for as long. Pages with
+   * a deadline are left alone; they leave on their own.
+   */
+  async dormancyCandidates(quiet: number, limit: number): Promise<{ id: string; title: string; project: string | null; lastUsedAt: number | null }[]> {
+    const since = now() - quiet;
+    return this.ctx.storage.sql.exec<{ id: string; title: string; project: string | null; last_used_at: number | null }>(
+      `SELECT a.id, a.title, a.project, a.last_used_at FROM artifacts a
+       WHERE ${LIVE_A} AND a.expires_at IS NULL AND a.dormant_at IS NULL AND COALESCE(a.last_used_at, a.updated_at) < ?
+         AND (a.project IS NULL OR NOT EXISTS (SELECT 1 FROM artifacts p WHERE p.project = a.project AND p.updated_at >= ?))
+       ORDER BY COALESCE(a.last_used_at, a.updated_at) LIMIT ?`, now(), since, since, limit,
+    ).toArray().map(r => ({ id: r.id, title: r.title, project: r.project, lastUsedAt: r.last_used_at }));
+  }
+  /** The Repo has archived itself: keep its link hashes here. False if the page is no longer live. */
+  async markDormant(id: string, hashes: { read: string; write: string; comment: string; clean: string }): Promise<boolean> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const row = sql.exec<{ title: string }>(`SELECT title FROM artifacts WHERE id = ? AND ${LIVE} AND dormant_at IS NULL`, id, now()).toArray()[0];
+      if (!row) return false;
+      sql.exec('UPDATE artifacts SET dormant_at = ?, dormant_hashes = ? WHERE id = ?', now(), JSON.stringify(hashes), id);
+      sql.exec('INSERT INTO activity (id,actor_id,action,artifact_id,artifact_title,created_at,target,details) VALUES (?,?,?,?,?,?,?,?)',
+        genId(), 'system', 'dormant', id, row.title, now(), null, null);
+      return true;
+    });
+  }
+  /** The Repo is back: links go to it again. Records how long the page slept. */
+  async markAwake(id: string): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const row = sql.exec<{ title: string; dormant_at: number | null }>('SELECT title, dormant_at FROM artifacts WHERE id = ?', id).toArray()[0];
+      if (!row || row.dormant_at == null) return;
+      sql.exec('UPDATE artifacts SET dormant_at = NULL, dormant_hashes = NULL WHERE id = ?', id);
+      sql.exec('INSERT INTO activity (id,actor_id,action,artifact_id,artifact_title,created_at,target,details) VALUES (?,?,?,?,?,?,?,?)',
+        genId(), 'system', 'woke', id, row.title, now(), null, JSON.stringify({ dormantDays: Math.floor((now() - row.dormant_at) / 86400) }));
+    });
+  }
+  async dormantHashes(id: string): Promise<{ read: string; write: string; comment: string; clean: string } | null> {
+    const row = this.ctx.storage.sql.exec<{ dormant_hashes: string | null }>('SELECT dormant_hashes FROM artifacts WHERE id = ? AND dormant_at IS NOT NULL', id).toArray()[0];
+    return row?.dormant_hashes ? JSON.parse(row.dormant_hashes) : null;
+  }
   /** Record a named use, at most once a day, so reads cost no write most of the time. */
   async used(id: string): Promise<void> {
     const t = now();
@@ -965,7 +1011,7 @@ export class Registry extends DurableObject<Env> {
 }
 /** The audit actions each Activity filter shows. */
 export const ACTIVITY_KINDS: Record<string, string[]> = {
-  artifacts: ['publish','delete','delete_forever','bin_restore','purged','rotate-comment-link','rotate-clean-link','revoke-clean-link','expired','archive','restore','rename','transfer','sharing_change','expiration'],
+  artifacts: ['publish','delete','delete_forever','bin_restore','purged','dormant','woke','wake_failed','dormancy_report','rotate-comment-link','rotate-clean-link','revoke-clean-link','expired','archive','restore','rename','transfer','sharing_change','expiration'],
   people: ['invite','invite_withdrawn','account_disabled','account_active'],
   credentials: ['credential_create','credential_revoke'],
   'sign-ins': ['sign_in'],
@@ -1003,4 +1049,4 @@ export function parseExpiration(value: unknown, maxTtl: number, secondsNow: numb
   return { expiresAt };
 }
 
-function toEntry(r: Row): Entry { return { id:r.id,slug:r.slug,title:r.title,createdAt:r.created_at,updatedAt:r.updated_at,expiresAt:r.expires_at,tip:r.tip,ownerId:r.owner_id ?? 'instance-owner',archived:!!r.archived,icon:r.icon ?? 'document',binnedAt:r.binned_at ?? null,binReason:r.bin_reason ?? null,lastUsedAt:r.last_used_at ?? null,project:r.project ?? null }; }
+function toEntry(r: Row): Entry { return { id:r.id,slug:r.slug,title:r.title,createdAt:r.created_at,updatedAt:r.updated_at,expiresAt:r.expires_at,tip:r.tip,ownerId:r.owner_id ?? 'instance-owner',archived:!!r.archived,icon:r.icon ?? 'document',binnedAt:r.binned_at ?? null,binReason:r.bin_reason ?? null,lastUsedAt:r.last_used_at ?? null,project:r.project ?? null,dormantAt:r.dormant_at ?? null }; }

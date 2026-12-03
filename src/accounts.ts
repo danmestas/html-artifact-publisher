@@ -4,6 +4,7 @@ import type { Caller } from './repo';
 import { ACTIVITY_KINDS, binSeconds, LOGIN_TTL, LOGIN_CODE_TTL, SESSION_TTL, REMEMBERED_SESSION_TTL, parseExpiration } from './registry';
 import { safeReturnTo } from '../public/auth-return.js';
 import { genId, genToken, isoOrNull, sha256hex, timingSafeEqual } from './util';
+import { wakeDormant, dormantRole, dormancySettings, runDormancy } from './dormant';
 
 export const registry = (env: Env) => env.REGISTRY.getByName('registry');
 export const publicUser = (u: Account) => ({ id:u.id,email:u.email,name:u.name,role:u.role });
@@ -166,7 +167,8 @@ async function libraryResults(req: Request, env: Env, user: Account | null, admi
     // repository a page came from, or when its owner last used it.
     const { lastUsedAt, project, ...shared } = e;
     const signals = e.canManage ? {lastUsedAt:isoOrNull(lastUsedAt ?? null),project:project ?? null} : {};
-    return {...shared,...document,...binned,...signals};
+    const dormant = e.dormantAt == null ? {} : {dormantAt:isoOrNull(e.dormantAt)};
+    return {...shared,...document,...binned,...signals,...dormant};
   });
   return json({...result,artifacts,nextCursor:result.nextCursor && cursorKind ? JSON.stringify([cursorKind,queryKey,result.nextCursor]) : result.nextCursor});
 }
@@ -186,7 +188,9 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       const artifactId = await r.resolve(key);
       if (!artifactId) return error('Not found',404);
       const token = authorization.slice(6).trim();
-      const permission = await env.REPO.getByName(artifactId).role({owner:false,token});
+      // A dormant page's Repo is empty: its link hashes wait in the Registry.
+      const hashes = await r.dormantHashes(artifactId);
+      const permission = hashes ? await dormantRole(hashes,{owner:false,token}) : await env.REPO.getByName(artifactId).role({owner:false,token});
       if (!permission) return error('Not found',404);
       if (permission === 'clean') return error('Clean read links cannot search',403);
       if ((url.searchParams.has('scope') && url.searchParams.get('scope') !== 'library')
@@ -262,6 +266,7 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
     const id = await r.resolve(legacyManage[1]!);
     const entry = id ? await r.get(id) : null;
     if (!id || !entry) return error('Not found',404);
+    if (entry.dormantAt && !(await wakeDormant(env,id))) return error('This page is waking up; try again shortly',503);
     const expiration = await env.REPO.getByName(id).setExpiration(requested.expiresAt,'instance-owner',entry.title);
     if (!expiration.found) return error('Not found',404);
     return expiration.projected ? json({ ok:true }) : json({ ok:true,expirationPending:true },202);
@@ -323,6 +328,15 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
     if (!admin) return error('Instance owner required',403);
   }
   if ((path==='/api/library' || path==='/api/admin/artifacts') && method==='GET') return libraryResults(req,env,user,path==='/api/admin/artifacts');
+  if (path==='/api/admin/dormancy' && method==='GET') {
+    // What the nightly pass would make dormant now: the list to read once
+    // before switching DORMANCY_MODE to on.
+    const settings = dormancySettings(env);
+    const candidates = await r.dormancyCandidates(settings.quietSeconds,500);
+    return json({ mode:settings.mode,quietDays:Math.round(settings.quietSeconds/86400),
+      candidates:candidates.map(c => ({ ...c,lastUsedAt:isoOrNull(c.lastUsedAt) })) });
+  }
+  if (path==='/api/admin/dormancy/run' && method==='POST') return json(await runDormancy(env));
   if (path==='/api/people' && method==='GET') {
     // Counts come from one grouped pass, not a query per person.
     const counts = await r.artifactCounts();
@@ -443,6 +457,8 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       // success: a Repo that is already gone must answer not found without a
       // rename or archive having landed first. The audit title is the one the
       // artifact will have once this request finishes.
+      // The deadline and the title live in the Repo too, so a dormant page wakes first.
+      if ((requested || renamed) && entry.dormantAt && !(await wakeDormant(env,id))) return error('This page is waking up; try again shortly',503);
       let expiration = null as null | { projected: boolean; found: boolean };
       if (requested) expiration = await env.REPO.getByName(id).setExpiration(requested.expiresAt,user.id,renamed ?? entry.title);
       if (expiration && !expiration.found) return error('Not found',404);

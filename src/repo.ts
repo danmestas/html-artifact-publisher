@@ -17,6 +17,7 @@ import { htmlSearchDocument, searchChunks, SEARCH_LIMITS, type SearchChunk, type
 import { externalRef } from './blobs';
 import { SearchSource } from './search-source';
 import { binSeconds } from './registry';
+import { dormantArchiveKey, dormantViewKey, dumpDatabase, restoreDatabase, gzip, gunzip, type DatabaseArchive } from './dormant';
 import { b64decode } from './util';
 
 /** Resolved by the Worker from independent session/guest credentials, never request JSON. */
@@ -1162,6 +1163,87 @@ export class Repo extends DurableObject<Env> {
     await this.env.REGISTRY.getByName('registry').remove(row.id, { reason: 'delete_forever', actor, title: row.title });
     await this.destroy();
     return true;
+  }
+
+  /**
+   * Go dormant: pack this repository (every table, row and index) into one
+   * archive in R2, keep a read-only view of the newest version beside it, hand
+   * the link hashes to the Registry, then drop this object's storage. Links
+   * keep working read-only from the view; wake() rebuilds the repository from
+   * the archive. Refuses anything with work in flight: a deadline, a pending
+   * projection or search index, the recycle bin, or a database too large.
+   */
+  async sleep(maxBytes: number): Promise<{ ok: boolean; reason?: string; bytes?: number }> {
+    this.ensureTable();
+    // Input stays gated from the snapshot to deleteAll(): every await below
+    // (gzip, R2, the Registry) would otherwise let a comment, a link rotation
+    // or a new deadline land after the dump and be lost with the storage.
+    return this.contentChange(() => this.ctx.blockConcurrencyWhile(async () => {
+      const sql = this.ctx.storage.sql;
+      const row = sql.exec<{ id: string; title: string; created_at: number; expires_at: number | null; binned_at: number | null; purging: number;
+        read_hash: string; write_hash: string; comment_hash: string; clean_hash: string }>(`SELECT * FROM _artifact LIMIT 1`).toArray()[0];
+      if (!row) return { ok: false, reason: 'missing' };
+      if (row.binned_at != null || row.purging || row.expires_at != null || this.pending() || this.searchPending()) return { ok: false, reason: 'busy' };
+      if (this.ctx.storage.sql.databaseSize > maxBytes) return { ok: false, reason: 'too large' };
+      const info = run<Record<string, unknown>>(this.ctx.storage, { op: 'info' });
+      const bundle = run<{ files: Record<string, string>; checkin?: string }>(this.ctx.storage, { op: 'bundle', at: '' });
+      if (!info.ok || !bundle.ok || !info.result || !bundle.result) return { ok: false, reason: 'unreadable' };
+      const archive = dumpDatabase(this.ctx.storage);
+      if (!archive) return { ok: false, reason: 'unsupported schema' };
+      const packed = await gzip(new TextEncoder().encode(JSON.stringify(archive)));
+      const view = { v: 1, id: row.id, title: row.title, createdAt: row.created_at, info: info.result, bundle: bundle.result };
+      await this.env.BLOBS.put(dormantArchiveKey(row.id), packed);
+      await this.env.BLOBS.put(dormantViewKey(row.id), JSON.stringify(view));
+      // Read the archive back before anything is dropped: it must restore.
+      const stored = await this.env.BLOBS.get(dormantArchiveKey(row.id));
+      let readable = false;
+      try {
+        const back = stored && JSON.parse(new TextDecoder().decode(await gunzip(new Uint8Array(await stored.arrayBuffer())))) as DatabaseArchive | null;
+        readable = !!back && back.v === archive.v && back.tables.length === archive.tables.length
+          && back.tables.every((t, i) => t.rows.length === archive.tables[i]!.rows.length);
+      } catch { readable = false; }
+      if (!readable) {
+        await this.env.BLOBS.delete([dormantArchiveKey(row.id), dormantViewKey(row.id)]);
+        return { ok: false, reason: 'archive not stored' };
+      }
+      const marked = await this.env.REGISTRY.getByName('registry').markDormant(row.id, {
+        read: row.read_hash, write: row.write_hash, comment: row.comment_hash, clean: row.clean_hash,
+      });
+      if (!marked) {
+        await this.env.BLOBS.delete([dormantArchiveKey(row.id), dormantViewKey(row.id)]);
+        return { ok: false, reason: 'not live' };
+      }
+      this.tableReady = false;
+      await this.ctx.storage.deleteAlarm();
+      await this.ctx.storage.deleteAll();
+      // deleteAll() resets the connection's pragmas; keep Fossil's setting.
+      this.ctx.storage.sql.exec('PRAGMA foreign_keys = OFF');
+      return { ok: true, bytes: packed.byteLength };
+    }));
+  }
+
+  /**
+   * Rebuild the repository from its dormant archive. Idempotent: a repository
+   * already here is left alone. Runs with input gated, so no request sees a
+   * half-restored database.
+   */
+  async wake(id: string): Promise<boolean> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const sql = this.ctx.storage.sql;
+      let present = false;
+      try { present = sql.exec(`SELECT 1 FROM _artifact LIMIT 1`).toArray().length > 0; } catch { /* nothing here yet */ }
+      if (!present) {
+        const object = await this.env.BLOBS.get(dormantArchiveKey(id));
+        if (!object) return false;
+        const archive = JSON.parse(new TextDecoder().decode(await gunzip(new Uint8Array(await object.arrayBuffer())))) as DatabaseArchive;
+        restoreDatabase(this.ctx.storage, archive);
+        this.tableReady = false;
+        this.ensureTable();
+      }
+      await this.env.REGISTRY.getByName('registry').markAwake(id);
+      await this.env.BLOBS.delete([dormantArchiveKey(id), dormantViewKey(id)]);
+      return true;
+    });
   }
 
   async destroy(): Promise<void> {

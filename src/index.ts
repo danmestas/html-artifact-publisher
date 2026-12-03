@@ -49,7 +49,8 @@ import { Repo } from './repo';
 import { preview } from './preview';
 import { publicationRoutes } from './publications';
 import { accountRoutes, artifactCaller, csrf, identity, readBody, needsReauthentication, reauthenticationError } from './accounts';
-import { Registry, testHooks } from './registry';
+import { Registry, testHooks, type Entry } from './registry';
+import { wakeDormant, dormantRole, dormantView, runDormancy } from './dormant';
 import {
   attachmentLink, blobKey, blobLinks, externalRef, getBlob, isSha, missingBlobs, pointersIn, putBlob,
   serveAttachmentBytes, serveExternalAttachment, verifyAttachmentLink,
@@ -519,6 +520,8 @@ async function handleAttachmentLink(req: Request, env: Env, key: string): Promis
   if (!id || id !== key) return denied();
   const link = await verifyAttachmentLink(env, id, new URL(req.url));
   if (!link) return denied();
+  // Discussion, attachments included, waits for a dormant page to wake.
+  if ((await registry(env).get(id))?.dormantAt) return json({ error: 'this page is dormant: its discussion returns when it wakes', code: 'dormant' }, 409);
   // The signature proves a reader of this artifact minted the link.
   const r = (await repo(env, id).op({ owner: true, token: '' }, { op: 'attachRead', target: link.target, name: link.name })) as FossilReply<AttachmentRow>;
   if (!r.ok || !r.result) return json({ error: 'not found' }, 404);
@@ -634,6 +637,63 @@ interface UpdateBody {
   project?: string | null;
 }
 
+/** Wake a dormant page: rebuild its repository from the archive. True once it is live again. */
+async function wakeArtifact(env: Env, id: string): Promise<boolean> {
+  return wakeDormant(env, id);
+}
+
+/**
+ * A dormant page, read-only: details, the newest version's files and its
+ * blobs come from the view the Repo stored before it slept. Discussion shows
+ * as empty, and history beyond the newest version is not served.
+ */
+async function serveDormant(req: Request, env: Env, entry: Entry, rest: string, who: Caller, canManage: boolean): Promise<Response> {
+  const id = entry.id;
+  const hashes = await registry(env).dormantHashes(id);
+  const role = hashes ? await dormantRole(hashes, who) : null;
+  const view = role ? await dormantView(env, id) : null;
+  if (!role || !view) return json({ error: 'not found', code: 'not_found' }, 404);
+  const url = new URL(req.url);
+  const at = url.searchParams.get('at') ?? '';
+  const tip = String(view.info.tip ?? view.bundle.checkin ?? '');
+  if (at && !tip.startsWith(at)) return json({ error: 'this page is dormant: only its newest version is available', code: 'dormant' }, 409);
+  if (rest === '') {
+    if (url.searchParams.has('tip')) return json({ tip });
+    if (role === 'clean') return json({ id, title: entry.title, icon: entry.icon ?? 'document', role, tip, canComment: false, canModerate: false, guestDiscussion: false, dormant: true });
+    return json({
+      ...view.info, id, title: entry.title, icon: entry.icon ?? 'document', role, expiresAt: null, canManage,
+      // A comment link or the edit link may still comment: posting wakes the page.
+      canComment: role === 'comment' || role === 'write', canModerate: role === 'comment' || role === 'write',
+      guestDiscussion: false, attached: null, dormant: true, dormantAt: isoOrNull(entry.dormantAt ?? null),
+    });
+  }
+  if (rest === '/bundle') {
+    const pointers = pointersIn(view.bundle.files);
+    const allowed = await registry(env).allowedBlobs(id, [`artifact:${id}`], Object.values(pointers).map(p => p.sha256));
+    const linked = Object.fromEntries(Object.entries(pointers).filter(([, p]) => allowed.includes(p.sha256)));
+    const missing = [...view.bundle.missing ?? [], ...Object.keys(pointers).filter(path => !(path in linked))];
+    return json({ ...view.bundle, missing, blobs: await blobLinks(env, id, linked) });
+  }
+  if (rest.startsWith('/files/')) {
+    if (role === 'clean') return json({ error: 'not found', code: 'not_found' }, 404);
+    let path: string;
+    try { path = decodeURIComponent(rest.slice('/files/'.length)); } catch { return json({ error: 'not found', code: 'not_found' }, 404); }
+    const data = view.bundle.files[path];
+    if (data === undefined) return json({ error: 'not found', code: 'not_found' }, 404);
+    return new Response(b64decode(data), { headers: { 'Content-Type': 'application/octet-stream', 'X-Checkin': tip, 'Cache-Control': 'no-store', ...corsHeaders(), ...secHeaders() } });
+  }
+  if (rest === '/tickets') {
+    if (role === 'clean') return json({ error: 'this link is view-only', code: 'forbidden' }, 403);
+    return json({ tickets: [], limit: 0, truncated: false, nextCursor: null, viewer: { key: null, label: '', verified: false }, guestDiscussion: false, dormant: true, responder: null });
+  }
+  if (rest === '/guest' && req.method === 'GET') {
+    if (role === 'clean') return json({ error: 'this link is view-only', code: 'forbidden' }, 403);
+    // Guest profiles sleep with the discussion; the reader can still comment, which wakes it.
+    return json({ guest: null, canComment: role !== 'read', canManage, dormant: true });
+  }
+  return json({ error: 'this page is dormant: open it with an edit or comment to wake it', code: 'dormant' }, 409);
+}
+
 /**
  * Every successful change made with comment or edit authority, or by a
  * signed-in account, is a use of the page: an update, a comment, saved page
@@ -662,6 +722,23 @@ async function artifactRequest(req: Request, env: Env, ctx: ExecutionContext, id
   const url = new URL(req.url);
   const at = url.searchParams.get('at') ?? '';
   const method = req.method;
+
+  if (entry?.dormantAt) {
+    // Reading a dormant page is answered from its view and never wakes it.
+    // Anything else (an edit, a comment, saved data, a link change, Wake)
+    // rebuilds the repository first and then runs as usual.
+    if (method === 'GET' || method === 'HEAD') return serveDormant(req, env, entry, rest, who, canManage);
+    // Only comment or edit authority may wake it: a reader or a stranger
+    // cannot pull a page out of dormancy by posting at it.
+    const hashes = await registry(env).dormantHashes(id);
+    const role = hashes ? await dormantRole(hashes, who) : null;
+    if (role !== 'comment' && role !== 'write') return json({ error: 'not found', code: 'not_found' }, 404);
+    if (!(await wakeArtifact(env, id))) return json({ error: 'this page is waking up; try again shortly', code: 'unavailable' }, 503);
+  }
+  if (rest === '/wake' && method === 'POST') {
+    if ((await stub.role(who)) !== 'write') return json({ error: 'not found', code: 'not_found' }, 404);
+    return json({ ok: true });
+  }
 
   if (rest === '') {
     if (method === 'GET') {
@@ -981,6 +1058,10 @@ async function handleSync(req: Request, env: Env, ctx: ExecutionContext, id: str
   const type = (req.headers.get('Content-Type') ?? '').split(';')[0]!.trim().toLowerCase();
   if (type !== 'application/x-fossil') return new Response('send sync requests as application/x-fossil\n', { status: 415 });
   const cookie = (req.headers.get('Cookie') ?? '').match(/(?:^|;\s*)x-f-l-c=([^;]*)/)?.[1] ?? '';
+  // Fossil needs the repository itself. Sync carries its credentials inside
+  // the body, past where this could check them, so it never wakes a page:
+  // the owner wakes it (Wake, an edit or a comment) and then clones.
+  if ((await registry(env).get(id))?.dormantAt) return errorReply('this page is dormant: wake it with an edit, a comment or Wake in the library, then sync again');
   const r = await repo(env, id).sync(new Uint8Array(await req.arrayBuffer()), cookie);
   if (r.code === 'not_found') return new Response('not found\n', { status: 404 });
   // Anything that failed was rolled back; tell the client so it stops.
@@ -1020,7 +1101,7 @@ async function handleViewer(req: Request, env: Env, assetPath = '/viewer', prefi
   const id = await reg.resolve(key);
   const entry = id ? await reg.get(id) : null;
   // Repo owns expiration; a stale Registry projection must not expose metadata.
-  const meta = entry ? await repo(env, entry.id).info() : null;
+  const meta = entry?.dormantAt ? { title: entry.title } : entry ? await repo(env, entry.id).info() : null;
   const title = meta?.title || 'Artifact';
   const icon = resolveIcon(meta ? entry?.icon : 'document', meta?.title);
   const origin = env.APP_ORIGIN || url.origin;
@@ -1084,6 +1165,10 @@ async function handleViewer(req: Request, env: Env, assetPath = '/viewer', prefi
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
 export default {
+  /** The nightly lifecycle pass (wrangler.jsonc triggers.crons). */
+  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(runDormancy(env).then(() => undefined, e => console.error(`dormancy pass: ${String(e)}`)));
+  },
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;

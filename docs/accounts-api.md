@@ -42,6 +42,8 @@ Changing `OWNER_EMAIL` preserves the owner ID and artifact ownership but revokes
 | `GET /api/search` | Same search/filter/cursor fields; optional `scope=inventory`, `artifactId` | Personal credentials: authorized library; legacy instance bearer: inventory; artifact Token: required exact-artifact scope |
 | `GET /api/admin/search-index` | —; returns `{status,processed,remaining,failed}` | Instance-owner account or existing instance automation bearer |
 | `POST /api/admin/search-index` | Exactly `{}`; returns `202` with the same progress fields | Same; members and artifact capabilities are denied |
+| `GET /api/admin/dormancy` | —; returns `{mode, quietDays, candidates}`, the pages the nightly pass would make dormant | Instance owner only |
+| `POST /api/admin/dormancy/run` | —; runs the pass now and returns `{mode, candidates, slept, skipped}` | Instance owner only |
 
 See [Content search](search-api.md) for remote-agent CLI/HTTPS examples, credential boundaries, snippets, coverage and resumable backfill.
 

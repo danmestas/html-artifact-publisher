@@ -637,8 +637,6 @@ interface UpdateBody {
   project?: string | null;
 }
 
-/** Wake a dormant page: rebuild its repository from the archive. True once it is live again. */
-
 /**
  * A dormant page, read-only: details, the newest version's files and its
  * blobs come from the view the Repo stored before it slept. Discussion shows
@@ -701,9 +699,13 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
   // A request that found the page live can reach its Repo just after it went
   // to sleep, and find it empty. Run it once more: a read then gets the
   // dormant view and a change wakes the page, as if it had arrived later.
-  const again = req.method === 'GET' || req.method === 'HEAD' ? req : req.clone();
+  // Only a small body is kept for the second run: a clone holds every byte the
+  // first run reads, so a large upload that loses this race keeps its 404.
+  const size = Number(req.headers.get('Content-Length') ?? NaN);
+  const small = req.body === null || (size <= Number.parseInt(env.MAX_PAYLOAD_BYTES, 10) && !rest.startsWith('/attachments'));
+  const again = req.body === null ? req : small ? req.clone() : null;
   let response = await artifactRequest(req, env, ctx, id, rest);
-  if (response.status === 404 && (await registry(env).get(id))?.dormantAt) response = await artifactRequest(again, env, ctx, id, rest);
+  if (again && response.status === 404 && (await registry(env).get(id))?.dormantAt) response = await artifactRequest(again, env, ctx, id, rest);
   // A delete is not work on the page: it is going to the recycle bin.
   if (!['GET', 'HEAD', 'OPTIONS', 'DELETE'].includes(req.method) && response.ok) {
     ctx.waitUntil((async () => {

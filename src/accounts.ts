@@ -292,13 +292,17 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       || (!actor.legacy && actor.user!.role!=='owner' && entry.ownerId!==actor.user!.id)) return error('Not found',404);
     const actorId = actor.user?.id ?? 'instance-owner';
     if (binned[2] && method==='POST') {
-      if (!(await env.REPO.getByName(entry.id).restore(actorId,entry.title))) return error('Not found',404);
-      return json({ ok:true,id:entry.id,viewerUrl:`${url.origin}/v/${entry.slug ?? entry.id}` });
+      const restored = await env.REPO.getByName(entry.id).restore(actorId,entry.title);
+      if (!restored.found) return error('Not found',404);
+      const body = { ok:true,id:entry.id,viewerUrl:`${url.origin}/v/${entry.slug ?? entry.id}` };
+      // Restored and durable; the library may lag until the Repo's retry lands.
+      return restored.projected ? json(body) : json({ ...body,restorePending:true },202);
     }
     if (!binned[2] && method==='DELETE') {
       if (actor.user && await needsReauthentication(req,env,actor)) return reauthenticationError();
-      await r.remove(entry.id);
-      await env.REPO.getByName(entry.id).destroy();
+      // The Repo claims the purge first, so a concurrent restore cannot win
+      // and a stale request cannot destroy a page restored meanwhile.
+      if (!(await env.REPO.getByName(entry.id).purge())) return error('Not found',404);
       await r.audit(actorId,'delete_forever',entry.id,entry.title);
       return new Response(null,{ status:204 });
     }

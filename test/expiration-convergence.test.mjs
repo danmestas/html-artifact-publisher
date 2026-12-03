@@ -136,6 +136,21 @@ test('a failed projection does not outlive an artifact deleted meanwhile', async
   });
 });
 
+test('a delete whose bin projection fails still leaves the library at once and converges', async () => {
+  await withWorker({ TEST_EXPIRATION_FAULT: 'fail-once', TEST_EXPIRATION_RETRY_MS: '500' }, async (w, call) => {
+    const a = await create(call, { title: 'Binned through a failure' });
+    assert.equal((await call(`/api/artifacts/${a.id}`, { method: 'DELETE' })).status, 204);
+    assert.equal(await libraryEntry(call, a.id), undefined, 'the library hides it before the retry lands');
+    assert.ok((await call('/api/bin')).json.artifacts.some(x => x.id === a.id), 'and the bin lists it');
+    await new Promise(r => setTimeout(r, 2000));
+    const restored = await call(`/api/bin/${a.id}/restore`, { method: 'POST' });
+    assert.equal(restored.status, 200, restored.text);
+    assert.ok(await libraryEntry(call, a.id), 'the retry did not undo the restore');
+    const events = (await call('/api/admin/activity?kind=artifacts&limit=100')).json.events.filter(e => e.artifactId === a.id);
+    assert.deepEqual(events.map(e => e.action).sort(), ['bin_restore', 'delete', 'publish'], 'one entry per change, none invented by the retry');
+  });
+});
+
 test('the retry alarm is armed before the Registry is asked', async () => {
   // The request dies after the intent is durable and the alarm is armed but
   // before the Registry is ever asked. Only the Retry-armed-before-projection

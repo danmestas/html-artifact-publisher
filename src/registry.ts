@@ -756,6 +756,8 @@ export class Registry extends DurableObject<Env> {
         if (input.binReason === 'expired') audit('system','expired',{ reason:'expired', expiresAt: isoOrNull(row.expires_at) });
         return 'applied';
       }
+      // Already hidden by the deleting request (hideBinned): nothing to audit.
+      if (row.binned_at != null && binnedAt != null) return 'applied';
       if (row.binned_at != null && binnedAt == null) {
         audit(input.actor || 'system','bin_restore',{ expiresAt: isoOrNull(input.expiresAt) });
         return 'applied';
@@ -770,6 +772,14 @@ export class Registry extends DurableObject<Env> {
     });
     if (dropAck) throw new Error('injected lost projection acknowledgement');
     return outcome;
+  }
+  /**
+   * Hide a row the Repo has just binned but could not project. It writes only
+   * an empty bin state and leaves the revision alone, so the Repo's own retry
+   * still lands (and a later restore, at a newer revision, still clears it).
+   */
+  async hideBinned(id: string, reason: string): Promise<void> {
+    this.ctx.storage.sql.exec('UPDATE artifacts SET binned_at=?, bin_reason=? WHERE id=? AND binned_at IS NULL',now(),reason,id);
   }
   async star(id: string, userId: string, starred: boolean): Promise<void> {
     this.ctx.storage.sql.exec(starred ? 'INSERT OR IGNORE INTO stars VALUES (?,?)' : 'DELETE FROM stars WHERE artifact_id=? AND user_id=?',id,userId);

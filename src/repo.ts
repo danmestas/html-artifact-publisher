@@ -192,6 +192,7 @@ export class Repo extends DurableObject<Env> {
     // Bin and restore are lifecycle intents projected with the expiration revision.
     if (!artifactCols.includes('binned_at')) sql.exec(`ALTER TABLE _artifact ADD COLUMN binned_at INTEGER`);
     if (!artifactCols.includes('bin_reason')) sql.exec(`ALTER TABLE _artifact ADD COLUMN bin_reason TEXT`);
+    if (!artifactCols.includes('purging')) sql.exec(`ALTER TABLE _artifact ADD COLUMN purging INTEGER NOT NULL DEFAULT 0`);
     this.tableReady = true;
   }
 
@@ -1014,8 +1015,8 @@ export class Repo extends DurableObject<Env> {
    */
   private async project(revision: number): Promise<boolean> {
     const row = this.ctx.storage.sql
-      .exec<{ id: string; expires_at: number | null; binned_at: number | null; bin_reason: string | null; pending_actor: string | null; pending_title: string | null }>(
-        `SELECT id, expires_at, binned_at, bin_reason, pending_actor, pending_title FROM _artifact LIMIT 1`,
+      .exec<{ id: string; expires_at: number | null; binned_at: number | null; bin_reason: string | null; pending_actor: string | null; pending_title: string | null; expiration_revision: number }>(
+        `SELECT id, expires_at, binned_at, bin_reason, pending_actor, pending_title, expiration_revision FROM _artifact LIMIT 1`,
       ).toArray()[0];
     if (!row) return false;
     // Test-only: widen the window between reading this intent and projecting
@@ -1025,6 +1026,11 @@ export class Repo extends DurableObject<Env> {
     if (env.TEST_EXPIRATION_HOLD_REVISION === String(revision)) {
       await new Promise(resolve => setTimeout(resolve, Number(env.TEST_EXPIRATION_HOLD_MS) || 1000));
     }
+    // The state read above belongs to the revision read with it, which may be
+    // newer than the one this call was made for. Sending it under the older
+    // number would let the Registry pair one intent's state with another's
+    // revision, and audit the wrong transition.
+    revision = row.expiration_revision;
     let outcome: 'applied' | 'stale' | 'missing';
     try {
       outcome = await this.env.REGISTRY.getByName('registry').projectExpiration({
@@ -1067,12 +1073,13 @@ export class Repo extends DurableObject<Env> {
   private async scheduleAlarm(): Promise<void> {
     this.ensureTable();
     const row = this.ctx.storage.sql
-      .exec<{ expires_at: number | null; binned_at: number | null }>(`SELECT expires_at, binned_at FROM _artifact LIMIT 1`).toArray()[0];
+      .exec<{ expires_at: number | null; binned_at: number | null; purging: number }>(`SELECT expires_at, binned_at, purging FROM _artifact LIMIT 1`).toArray()[0];
     if (!row) { await this.ctx.storage.deleteAlarm(); return; }
     const times: number[] = [];
-    if (row.binned_at != null) times.push((row.binned_at + this.binSeconds()) * 1000);
+    if (row.binned_at != null) times.push(row.purging ? Date.now() + this.retryMs() : (row.binned_at + this.binSeconds()) * 1000);
     else if (row.expires_at != null) times.push(row.expires_at * 1000);
-    if (this.pending() || this.searchPending()) times.push(Date.now() + this.retryMs());
+    // Search work waits while the page is in the bin; restore resumes it.
+    if (this.pending() || (row.binned_at == null && this.searchPending())) times.push(Date.now() + this.retryMs());
     if (!times.length) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(Math.min(...times));
   }
@@ -1087,7 +1094,7 @@ export class Repo extends DurableObject<Env> {
    * Registry like an expiration, so a lost projection is retried by the alarm.
    * Returns false when there is no page, or it is already in the bin.
    */
-  async bin(reason: 'deleted' | 'expired', actor: string, title: string | null): Promise<boolean> {
+  async bin(reason: 'deleted' | 'expired', actor: string, title: string | null): Promise<{ found: boolean; projected: boolean }> {
     this.ensureTable();
     const now = Math.floor(Date.now() / 1000);
     const revision = this.ctx.storage.transactionSync(() => {
@@ -1098,11 +1105,11 @@ export class Repo extends DurableObject<Env> {
         now, reason, actor, title);
       return row.expiration_revision + 1;
     });
-    if (revision == null) return false;
+    if (revision == null) return { found: false, projected: false };
     await this.scheduleAlarm();
-    await this.project(revision);
+    const projected = await this.project(revision);
     await this.scheduleAlarm();
-    return true;
+    return { found: true, projected };
   }
 
   /**
@@ -1110,22 +1117,46 @@ export class Repo extends DurableObject<Env> {
    * as they were. A deadline that passed while it was in the bin is cleared,
    * so a restored page stays until someone deletes it.
    */
-  async restore(actor: string, title: string | null): Promise<boolean> {
+  async restore(actor: string, title: string | null): Promise<{ found: boolean; projected: boolean }> {
     this.ensureTable();
     const now = Math.floor(Date.now() / 1000);
     const revision = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const row = sql.exec<{ expiration_revision: number; binned_at: number | null }>(`SELECT expiration_revision, binned_at FROM _artifact LIMIT 1`).toArray()[0];
-      if (!row || row.binned_at == null) return null;
+      const row = sql.exec<{ expiration_revision: number; binned_at: number | null; purging: number }>(`SELECT expiration_revision, binned_at, purging FROM _artifact LIMIT 1`).toArray()[0];
+      // A purge that has begun cannot be undone: its library row may already be gone.
+      if (!row || row.binned_at == null || row.purging) return null;
       sql.exec(`UPDATE _artifact SET binned_at = NULL, bin_reason = NULL,
         expires_at = CASE WHEN expires_at IS NOT NULL AND expires_at <= ? THEN NULL ELSE expires_at END,
         expiration_revision = expiration_revision + 1, pending_actor = ?, pending_title = COALESCE(?, title)`, now, actor, title);
       return row.expiration_revision + 1;
     });
-    if (revision == null) return false;
+    if (revision == null) return { found: false, projected: false };
     await this.scheduleAlarm();
-    await this.project(revision);
+    const projected = await this.project(revision);
     await this.scheduleAlarm();
+    return { found: true, projected };
+  }
+
+  /**
+   * Delete a binned page for good. The purge is claimed in this object's own
+   * transaction before the library row is removed, so a restore arriving
+   * during the removal is refused instead of answering success for a page
+   * about to be destroyed, and a stale purge cannot destroy a restored page.
+   * A purge cut short is finished by the alarm, which the claim arms at once.
+   */
+  async purge(): Promise<boolean> {
+    this.ensureTable();
+    const row = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const r = sql.exec<{ id: string; title: string; binned_at: number | null }>(`SELECT id, title, binned_at FROM _artifact LIMIT 1`).toArray()[0];
+      if (!r || r.binned_at == null) return null;
+      sql.exec(`UPDATE _artifact SET purging = 1`);
+      return r;
+    });
+    if (!row) return false;
+    await this.ctx.storage.setAlarm(Date.now() + this.retryMs());
+    await this.env.REGISTRY.getByName('registry').remove(row.id);
+    await this.destroy();
     return true;
   }
 
@@ -1163,12 +1194,16 @@ export class Repo extends DurableObject<Env> {
         ).toArray()[0];
       if (!row) { await this.ctx.storage.deleteAlarm(); return; }
     }
-    if (row.binned_at != null && (row.binned_at + this.binSeconds()) * 1000 <= Date.now()) {
-      // Purge: remove the library row before this object's storage. The call
-      // is idempotent, and a failure leaves the alarm retryable rather than the
-      // library pointing at an artifact whose repository is gone. The removal
-      // records the purge in the same transaction, only while the row is there.
-      await this.env.REGISTRY.getByName('registry').remove(row.id, { reason: 'purged', title: row.title });
+    // 1: a Delete forever was claimed; 2: the bin's time ran out.
+    const purging = this.ctx.storage.sql.exec<{ purging: number }>(`SELECT purging FROM _artifact LIMIT 1`).toArray()[0]?.purging ?? 0;
+    if (row.binned_at != null && (purging || (row.binned_at + this.binSeconds()) * 1000 <= Date.now())) {
+      // Purge: claim it, then remove the library row before this object's
+      // storage. A failure leaves the claim and its alarm to retry, rather than
+      // the library pointing at an artifact whose repository is gone. A purge
+      // that comes due by time is audited once, in the removal's transaction;
+      // a Delete forever is audited by the request that made it.
+      if (!purging) this.ctx.storage.sql.exec(`UPDATE _artifact SET purging = 2`);
+      await this.env.REGISTRY.getByName('registry').remove(row.id, purging === 1 ? undefined : { reason: 'purged', title: row.title });
       await this.destroy();
       return;
     }
@@ -1179,7 +1214,7 @@ export class Repo extends DurableObject<Env> {
       await this.bin('expired', '', row.title);
       return;
     }
-    if (this.searchPending()) await this.contentChange(() => this.projectSearchIndex());
+    if (row.binned_at == null && this.searchPending()) await this.contentChange(() => this.projectSearchIndex());
     // Expiration and content projection share this object's one alarm.
     await this.scheduleAlarm();
   }

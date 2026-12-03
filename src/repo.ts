@@ -1094,7 +1094,7 @@ export class Repo extends DurableObject<Env> {
    * Registry like an expiration, so a lost projection is retried by the alarm.
    * Returns false when there is no page, or it is already in the bin.
    */
-  async bin(reason: 'deleted' | 'expired', actor: string, title: string | null): Promise<{ found: boolean; projected: boolean }> {
+  async bin(reason: 'deleted' | 'expired', actor: string, title: string | null): Promise<{ found: boolean; projected: boolean; revision: number }> {
     this.ensureTable();
     const now = Math.floor(Date.now() / 1000);
     const revision = this.ctx.storage.transactionSync(() => {
@@ -1105,11 +1105,11 @@ export class Repo extends DurableObject<Env> {
         now, reason, actor, title);
       return row.expiration_revision + 1;
     });
-    if (revision == null) return { found: false, projected: false };
+    if (revision == null) return { found: false, projected: false, revision: 0 };
     await this.scheduleAlarm();
     const projected = await this.project(revision);
     await this.scheduleAlarm();
-    return { found: true, projected };
+    return { found: true, projected, revision };
   }
 
   /**
@@ -1144,18 +1144,21 @@ export class Repo extends DurableObject<Env> {
    * about to be destroyed, and a stale purge cannot destroy a restored page.
    * A purge cut short is finished by the alarm, which the claim arms at once.
    */
-  async purge(): Promise<boolean> {
+  async purge(actor: string): Promise<boolean> {
     this.ensureTable();
     const row = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const r = sql.exec<{ id: string; title: string; binned_at: number | null }>(`SELECT id, title, binned_at FROM _artifact LIMIT 1`).toArray()[0];
-      if (!r || r.binned_at == null) return null;
-      sql.exec(`UPDATE _artifact SET purging = 1`);
+      const r = sql.exec<{ id: string; title: string; binned_at: number | null; purging: number }>(`SELECT id, title, binned_at, purging FROM _artifact LIMIT 1`).toArray()[0];
+      // One purge at a time: a timed purge already running owns the deletion and its audit.
+      if (!r || r.binned_at == null || r.purging) return null;
+      sql.exec(`UPDATE _artifact SET purging = 1, pending_actor = ?`, actor);
       return r;
     });
     if (!row) return false;
     await this.ctx.storage.setAlarm(Date.now() + this.retryMs());
-    await this.env.REGISTRY.getByName('registry').remove(row.id);
+    // Audited in the removal's own transaction, so a purge the alarm has to
+    // finish is still recorded, once.
+    await this.env.REGISTRY.getByName('registry').remove(row.id, { reason: 'delete_forever', actor, title: row.title });
     await this.destroy();
     return true;
   }
@@ -1195,7 +1198,8 @@ export class Repo extends DurableObject<Env> {
       if (!row) { await this.ctx.storage.deleteAlarm(); return; }
     }
     // 1: a Delete forever was claimed; 2: the bin's time ran out.
-    const purging = this.ctx.storage.sql.exec<{ purging: number }>(`SELECT purging FROM _artifact LIMIT 1`).toArray()[0]?.purging ?? 0;
+    const claim = this.ctx.storage.sql.exec<{ purging: number; pending_actor: string | null }>(`SELECT purging, pending_actor FROM _artifact LIMIT 1`).toArray()[0];
+    const purging = claim?.purging ?? 0;
     if (row.binned_at != null && (purging || (row.binned_at + this.binSeconds()) * 1000 <= Date.now())) {
       // Purge: claim it, then remove the library row before this object's
       // storage. A failure leaves the claim and its alarm to retry, rather than
@@ -1203,7 +1207,9 @@ export class Repo extends DurableObject<Env> {
       // that comes due by time is audited once, in the removal's transaction;
       // a Delete forever is audited by the request that made it.
       if (!purging) this.ctx.storage.sql.exec(`UPDATE _artifact SET purging = 2`);
-      await this.env.REGISTRY.getByName('registry').remove(row.id, purging === 1 ? undefined : { reason: 'purged', title: row.title });
+      await this.env.REGISTRY.getByName('registry').remove(row.id, purging === 1
+        ? { reason: 'delete_forever', actor: claim?.pending_actor ?? 'system', title: row.title }
+        : { reason: 'purged', title: row.title });
       await this.destroy();
       return;
     }

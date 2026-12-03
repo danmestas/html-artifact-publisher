@@ -302,8 +302,8 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       if (actor.user && await needsReauthentication(req,env,actor)) return reauthenticationError();
       // The Repo claims the purge first, so a concurrent restore cannot win
       // and a stale request cannot destroy a page restored meanwhile.
-      if (!(await env.REPO.getByName(entry.id).purge())) return error('Not found',404);
-      await r.audit(actorId,'delete_forever',entry.id,entry.title);
+      // Audited by the Repo's removal, once, even if the alarm has to finish it.
+      if (!(await env.REPO.getByName(entry.id).purge(actorId))) return error('Not found',404);
       return new Response(null,{ status:204 });
     }
     return error('Method not allowed',405);

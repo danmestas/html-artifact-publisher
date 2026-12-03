@@ -719,7 +719,7 @@ async function handleArtifact(req: Request, env: Env, ctx: ExecutionContext, id:
         // The library must stop listing it, and serving its bytes, now. If
         // the projection failed, hide the row directly; the Repo's retry then
         // lands the same state under its revision.
-        if (!binned.projected) await registry(env).hideBinned(id, 'deleted');
+        if (!binned.projected) await registry(env).hideBinned(id, 'deleted', binned.revision);
       }
       await registry(env).audit(actor.user?.id ?? 'instance-owner', forever ? 'delete_forever' : 'delete', id, entry?.title);
       return new Response(null, { status: 204, headers: { ...corsHeaders(), ...secHeaders() } });

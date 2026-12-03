@@ -145,3 +145,19 @@ test('the CLI deletes to the bin, restores, and deletes forever', async () => {
   assert.ok(!(await bin()).some(x => x.id === a.id));
   assert.notEqual((await cli('restore', a.id)).code, 0);
 });
+
+test('another member, even one granted edit access, cannot list, restore or purge a binned page', async () => {
+  const send = (path, { method = 'GET', body, who = cookie } = {}) => fetch(app.base + path, {
+    method, headers: { 'Content-Type': 'application/json', Origin: app.base, Cookie: who }, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const invited = await (await send('/api/invitations', { method: 'POST', body: { email: 'member@example.com' } })).json();
+  const verified = await send('/api/auth/verify', { method: 'POST', body: { token: new URL(invited.loginUrl).hash.slice(7) }, who: '' });
+  const member = { cookie: verified.headers.get('Set-Cookie').split(';')[0], id: (await verified.json()).user.id };
+  const a = await create('Shared then binned');
+  assert.equal((await send(`/api/artifacts/${a.id}/sharing`, { method: 'PUT', body: { userId: member.id, permission: 'write' } })).status, 200);
+  await call(`/api/artifacts/${a.id}`, { method: 'DELETE' });
+  assert.ok(!(await (await send('/api/bin?limit=100', { who: member.cookie })).json()).artifacts.some(x => x.id === a.id), 'not listed to the grantee');
+  assert.equal((await send(`/api/bin/${a.id}/restore`, { method: 'POST', who: member.cookie })).status, 404);
+  assert.equal((await send(`/api/bin/${a.id}`, { method: 'DELETE', who: member.cookie })).status, 404);
+  assert.ok((await bin()).some(x => x.id === a.id), 'still in the bin for its owner');
+});

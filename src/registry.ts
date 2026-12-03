@@ -286,13 +286,13 @@ export class Registry extends DurableObject<Env> {
    * after a lost acknowledgement finds nothing and adds no second event. The
    * event keeps the title and the reason after the listing row is gone.
    */
-  async remove(id: string, context?: { reason?: 'expired' | 'purged'; expiresAt?: number | null; title?: string | null }): Promise<void> {
+  async remove(id: string, context?: { reason?: 'expired' | 'purged' | 'delete_forever'; actor?: string; expiresAt?: number | null; title?: string | null }): Promise<void> {
     const orphans = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      if (context?.reason === 'purged') {
+      if (context?.reason === 'purged' || context?.reason === 'delete_forever') {
         const row = sql.exec<{ title: string; bin_reason: string | null }>('SELECT title, bin_reason FROM artifacts WHERE id = ?',id).toArray()[0];
         if (row) sql.exec('INSERT INTO activity (id,actor_id,action,artifact_id,artifact_title,created_at,target,details) VALUES (?,?,?,?,?,?,?,?)',
-          genId(),'system','purged',id,context.title ?? row.title,now(),null,JSON.stringify({ reason: row.bin_reason }));
+          genId(),context.reason === 'purged' ? 'system' : context.actor ?? 'system',context.reason,id,context.title ?? row.title,now(),null,JSON.stringify({ reason: row.bin_reason }));
       }
       if (context?.reason === 'expired') {
         const row = sql.exec<{ title: string; expires_at: number | null }>('SELECT title, expires_at FROM artifacts WHERE id = ?',id).toArray()[0];
@@ -778,8 +778,10 @@ export class Registry extends DurableObject<Env> {
    * an empty bin state and leaves the revision alone, so the Repo's own retry
    * still lands (and a later restore, at a newer revision, still clears it).
    */
-  async hideBinned(id: string, reason: string): Promise<void> {
-    this.ctx.storage.sql.exec('UPDATE artifacts SET binned_at=?, bin_reason=? WHERE id=? AND binned_at IS NULL',now(),reason,id);
+  async hideBinned(id: string, reason: string, revision: number): Promise<void> {
+    // Only while nothing at or after the bin's revision has landed: a restore
+    // projected meanwhile must not be hidden again.
+    this.ctx.storage.sql.exec('UPDATE artifacts SET binned_at=?, bin_reason=? WHERE id=? AND binned_at IS NULL AND expiration_revision < ?',now(),reason,id,revision);
   }
   async star(id: string, userId: string, starred: boolean): Promise<void> {
     this.ctx.storage.sql.exec(starred ? 'INSERT OR IGNORE INTO stars VALUES (?,?)' : 'DELETE FROM stars WHERE artifact_id=? AND user_id=?',id,userId);

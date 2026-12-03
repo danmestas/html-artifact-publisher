@@ -1954,16 +1954,33 @@ function cliSetupGuide() {
     node('pre', {}, node('code', { textContent: commands })), copy,
     node('p', {}, node('a', { href: 'https://github.com/danmestas/html-artifact-publisher#cli-usage', target: '_blank', rel: 'noopener noreferrer', textContent: 'Full CLI instructions' })));
 }
+// Agents fetch pages shared with you as you: no viewer, no link token, just the credential.
+function agentReadGuide() {
+  const commands = [
+    'export HAP_TOKEN="<your-read-only-credential>"',
+    `curl -fsS -H "Authorization: Bearer $HAP_TOKEN" \\`,
+    `  ${JSON.stringify(`${location.origin}/api/artifacts/<id>/files/index.html`)}`,
+  ].join('\n');
+  const copy = button('Copy agent example', async () => {
+    try { await navigator.clipboard.writeText(commands); notify('Agent example copied. Replace the placeholders locally.'); }
+    catch { notify('Clipboard unavailable. Select and copy the agent example.'); }
+  });
+  return node('section', { className: 'cli-guide' },
+    node('h2', { textContent: 'Let your agents read pages shared with you' }),
+    node('p', { className: 'muted', textContent: 'Create a read-only credential and give it to your agent as an environment variable. The agent can then read any page shared with your account, using the ID from the page address (/v/<id>). It cannot publish, comment or change anything. Revoke it here at any time.' }),
+    node('pre', {}, node('code', { textContent: commands })), copy,
+    node('p', {}, node('a', { href: '/llms.txt', target: '_blank', rel: 'noopener', textContent: 'Agent instructions (llms.txt)' })));
+}
 function renderCredentials(credentials) {
-  if (!credentials.length) return $('content').replaceChildren(empty('Publish as yourself', 'Create a named API credential for your CLI. The secret is displayed only once.'), cliSetupGuide());
+  if (!credentials.length) return $('content').replaceChildren(empty('Publish or read as yourself', 'Create a named API credential for your CLI or your agents. The secret is displayed only once.'), cliSetupGuide(), agentReadGuide());
   const list = node('div', { className: 'record-list' });
   for (const c of credentials) list.append(node('div', { className: 'record' },
-    node('div', { className: 'identity' }, node('strong', { textContent: c.name }), node('small', { textContent: `Created ${dateText(c.createdAt)}` })),
+    node('div', { className: 'identity' }, node('strong', { textContent: c.name }), node('small', { textContent: `${c.access === 'read' ? 'Read only' : 'Full access'} · Created ${dateText(c.createdAt)}` })),
     button('Revoke', () => confirmAction('Revoke credential?', `Any CLI using “${c.name}” will lose access immediately. This cannot be undone.`, 'Revoke credential', async () => {
       await api(`/api/credentials/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
       notify('Credential revoked.');
     }, true))));
-  $('content').replaceChildren(list, cliSetupGuide());
+  $('content').replaceChildren(list, cliSetupGuide(), agentReadGuide());
 }
 
 function openDialog(title, ...children) {
@@ -2327,6 +2344,9 @@ function openCreateCredential() {
   const form = node('form');
   form.append(node('p', { className: 'muted', textContent: 'A credential acts as your account. Give each device or integration its own name. Keep it private.' }));
   const name = formField(form, 'Credential name', node('input', { id: 'credential-name', required: true, maxLength: 100, placeholder: 'Laptop CLI', autocomplete: 'off' }));
+  const access = formField(form, 'Access', node('select', { id: 'credential-access' },
+    node('option', { value: 'full', textContent: 'Full: publish, update and manage your artifacts' }),
+    node('option', { value: 'read', textContent: 'Read only: for agents that read pages shared with you' })));
   const create = node('button', { type: 'submit', className: 'primary full', textContent: 'Create credential' });
   form.append(create);
   form.addEventListener('submit', e => {
@@ -2334,7 +2354,7 @@ function openCreateCredential() {
     dialogTask(async () => {
       if (!name.value.trim()) throw new Error('Enter a credential name.');
       const epoch = accountEpoch, seq = dialogSequence;
-      const data = await api('/api/credentials', { method: 'POST', body: { name: name.value.trim() } });
+      const data = await api('/api/credentials', { method: 'POST', body: { name: name.value.trim(), access: access.value } });
       if (epoch !== accountEpoch || seq !== dialogSequence) return;
       // Never persist the secret, put it in a URL, or send it into an artifact.
       const secret = node('div', { className: 'secret', textContent: data.token, tabIndex: 0, ariaLabel: 'New API credential' });
@@ -2344,7 +2364,7 @@ function openCreateCredential() {
       });
       openDialog('Save your credential now', node('p', { className: 'notice', textContent: 'This is the only time this credential will be shown. Save it in your secret manager before closing.' }),
         secret, node('div', { className: 'actions' }, copy, button('I’ve saved it', () => closeDialog())),
-        node('p', { className: 'explain', textContent: 'Never include your credential in HTML, URLs, screenshots, or shared files.' }), cliSetupGuide());
+        node('p', { className: 'explain', textContent: 'Never include your credential in HTML, URLs, screenshots, or shared files.' }), data.access === 'read' ? agentReadGuide() : cliSetupGuide());
     }, { close: false, reload: true });
   });
   openDialog('Create API credential', form);

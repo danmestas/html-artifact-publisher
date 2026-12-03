@@ -21,7 +21,8 @@ export interface Entry {
   /** Set while the page is dormant: its storage is archived and its links serve a read-only view. */
   dormantAt?: number | null;
 }
-export type Account = { id: string; email: string; name: string; role: 'owner' | 'member'; status: 'active' | 'invited' | 'disabled'; created_at?: number | null; signed_in_at?: number | null };
+export type CredentialAccess = 'read' | 'full';
+export type Account = { id: string; email: string; name: string; role: 'owner' | 'member'; status: 'active' | 'invited' | 'disabled'; created_at?: number | null; signed_in_at?: number | null; credential_access?: CredentialAccess };
 type Row = { id: string; slug: string | null; title: string; created_at: number; updated_at: number; expires_at: number | null; tip: string; owner_id: string | null; archived: number; icon: string; binned_at?: number | null; bin_reason?: string | null; last_used_at?: number | null; project?: string | null; dormant_at?: number | null; dormant_hashes?: string | null };
 const now = () => Math.floor(Date.now() / 1000);
 /** How long a sign-in link works, in seconds. The mail and the sign-in page state the same figure. */
@@ -115,6 +116,8 @@ export class Registry extends DurableObject<Env> {
       sql.exec('ALTER TABLE accounts ADD COLUMN signed_in_at INTEGER');
       sql.exec("UPDATE accounts SET signed_in_at = COALESCE(created_at, 0) WHERE status != 'invited'");
     }
+    // 'read' credentials let an agent read what its account can see, and change nothing.
+    if (!sql.exec<{ name: string }>('PRAGMA table_info(credentials)').toArray().some(c => c.name === 'access')) sql.exec("ALTER TABLE credentials ADD COLUMN access TEXT NOT NULL DEFAULT 'full'");
     if (!sql.exec<{ name: string }>('PRAGMA table_info(activity)').toArray().some(c => c.name === 'target')) sql.exec('ALTER TABLE activity ADD COLUMN target TEXT');
     // Structured metadata for an event (an expiration's deadline, for one).
     // Rows written before this column have none: their date is unknown, which
@@ -691,7 +694,7 @@ export class Registry extends DurableObject<Env> {
   }
   async authenticate(hash: string, credential = false): Promise<Account | null> {
     const sql = this.ctx.storage.sql;
-    return sql.exec<Account>(`SELECT a.* FROM accounts a JOIN ${credential ? 'credentials' : 'sessions'} s ON s.user_id=a.id WHERE s.hash=? AND a.status='active' ${credential ? '' : 'AND s.expires > ?'}`, ... (credential ? [hash] : [hash,now()])).toArray()[0] ?? null;
+    return sql.exec<Account>(`SELECT a.*${credential ? ',s.access AS credential_access' : ''} FROM accounts a JOIN ${credential ? 'credentials' : 'sessions'} s ON s.user_id=a.id WHERE s.hash=? AND a.status='active' ${credential ? '' : 'AND s.expires > ?'}`, ... (credential ? [hash] : [hash,now()])).toArray()[0] ?? null;
   }
   /** Long-lived remembered sessions need recent proof before increasing access. */
   async sessionNeedsReauth(hash: string): Promise<boolean> {
@@ -701,14 +704,14 @@ export class Registry extends DurableObject<Env> {
   async discardLogin(hash: string): Promise<void> { this.ctx.storage.sql.exec('DELETE FROM logins WHERE hash = ?',hash); }
   async logout(hash: string): Promise<void> { this.ctx.storage.sql.exec('DELETE FROM sessions WHERE hash = ?',hash); }
   async credentials(userId: string) {
-    return this.ctx.storage.sql.exec<{ id: string; name: string; createdAt: number }>('SELECT id,name,created_at AS createdAt FROM credentials WHERE user_id=? ORDER BY created_at DESC LIMIT 100',userId).toArray();
+    return this.ctx.storage.sql.exec<{ id: string; name: string; access: CredentialAccess; createdAt: number }>('SELECT id,name,access,created_at AS createdAt FROM credentials WHERE user_id=? ORDER BY created_at DESC LIMIT 100',userId).toArray();
   }
-  async credential(userId: string, id: string, name: string, hash: string): Promise<boolean> {
+  async credential(userId: string, id: string, name: string, hash: string, access: CredentialAccess = 'full'): Promise<boolean> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const count = sql.exec<{ n: number }>('SELECT count(*) AS n FROM credentials WHERE user_id=?',userId).one().n;
       if (count >= 100) return false;
-      sql.exec('INSERT INTO credentials VALUES (?,?,?,?,?)',id,hash,userId,name,now());
+      sql.exec('INSERT INTO credentials (id,hash,user_id,name,created_at,access) VALUES (?,?,?,?,?,?)',id,hash,userId,name,now(),access);
       return true;
     });
   }

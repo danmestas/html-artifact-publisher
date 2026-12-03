@@ -609,6 +609,9 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO accounts (id,email,name,role,status,created_at) VALUES (?, ?, ?, 'member', 'invited', ?)`,genId(),email,name,now());
     return (await this.byEmail(email))!;
   }
+  async rename(id: string, name: string): Promise<void> {
+    this.ctx.storage.sql.exec('UPDATE accounts SET name = ? WHERE id = ?',name,id);
+  }
   async status(id: string, status: string): Promise<void> {
     this.ctx.storage.transactionSync(() => {
       // Reactivating an account that never completed a sign-in puts it back under Invitations.

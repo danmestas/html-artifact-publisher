@@ -498,6 +498,8 @@ $('different-email').addEventListener('click', backToForm);
 // The account menu: appearance, API credentials and sign out, behind one row.
 function closeAccountMenu() {
   $('account-menu').hidden = true;
+  $('account-name-status').textContent = '';
+  if (user) $('account-name-input').value = user.name || '';
   $('account-menu-button').setAttribute('aria-expanded', 'false');
 }
 $('account-menu-button').addEventListener('click', () => {
@@ -528,6 +530,24 @@ function focusSearchFragment() {
   $('search').select();
   return true;
 }
+$('account-name-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const input = $('account-name-input'), status = $('account-name-status'), button = e.currentTarget.querySelector('button');
+  const name = input.value.trim();
+  if (!name) { status.textContent = 'Enter a name.'; return; }
+  button.disabled = true; status.textContent = 'Saving…';
+  try {
+    const result = await api('/api/session', { method: 'PATCH', body: { name } });
+    user = result.user;
+    $('account-name').textContent = user.name;
+    $('account-avatar').textContent = initials(user.name);
+    status.textContent = 'Saved';
+  } catch (err) {
+    status.textContent = err?.message || 'Could not save your name. Try again.';
+    return;
+  } finally { button.disabled = false; }
+  loadPage().catch(() => {});
+});
 $('logout').addEventListener('click', async () => {
   $('logout').disabled = true;
   try {
@@ -1071,6 +1091,7 @@ async function showApp() {
   $('account-email').textContent = user.email;
   $('account-avatar').textContent = initials(user.name || user.email);
   $('account-role').textContent = user.role === 'owner' ? 'Instance owner' : 'Member';
+  $('account-name-input').value = user.name || '';
   document.querySelectorAll('[data-owner-only]').forEach(n => { n.hidden = user.role !== 'owner'; });
   await loadPage();
   loadRecent();

@@ -648,3 +648,21 @@ test('legacy owner migration, account-filtered old listing, pagination and revoc
   assert.equal(new Set(ids).size,ids.length); assert.ok(ids.length>=7);
   for (const filter of ['view=unknown','cursor='+encodeURIComponent('[0,{}]')]) assert.equal((await api('/api/library?'+filter,{cookie:ownerAccount.cookie})).status,400);
 });
+
+test('an account sets its own display name, and it shows as the owner name',async()=>{
+  const owner=await login('owner@example.com');
+  assert.equal(owner.user.name,'Instance owner');
+  assert.equal((await api('/api/session',{method:'PATCH',body:{name:'Dan'}})).status,401);
+  assert.equal((await api('/api/session',{method:'PATCH',cookie:owner.cookie,origin:'https://evil.example',body:{name:'Mallory'}})).status,403);
+  for (const name of ['','   ','x'.repeat(101),42,'dan@example.com','a\nb','http://x']) assert.equal((await api('/api/session',{method:'PATCH',cookie:owner.cookie,body:{name}})).status,400);
+  const renamed=await api('/api/session',{method:'PATCH',cookie:owner.cookie,body:{name:'  Dan Owner  '}});
+  assert.equal(renamed.status,200,renamed.text);
+  assert.equal(renamed.json.user.name,'Dan Owner');
+  assert.equal((await api('/api/session',{cookie:owner.cookie})).json.user.name,'Dan Owner');
+  await create({cookie:owner.cookie});
+  const people=await api('/api/people',{cookie:owner.cookie});
+  assert.ok(JSON.stringify(people.json).includes('Dan Owner'),people.text);
+  const library=await api('/api/library',{cookie:owner.cookie});
+  assert.ok(library.json.artifacts.some(i=>i.ownerName==='Dan Owner'),library.text);
+  assert.equal((await api('/api/auth/logout',{method:'POST',cookie:owner.cookie})).status,200);
+});

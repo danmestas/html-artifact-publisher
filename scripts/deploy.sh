@@ -37,6 +37,15 @@ node -e '
       process.exit(1);
     }
   }
+  if (process.env.STUDIO_ORIGIN) {
+    const studioOrigin = new URL(process.env.STUDIO_ORIGIN);
+    if (studioOrigin.protocol !== "https:" || studioOrigin.origin !== process.env.STUDIO_ORIGIN ||
+        studioOrigin.username || studioOrigin.password || studioOrigin.origin === origin.origin ||
+        ["localhost", "127.0.0.1", "[::1]"].includes(studioOrigin.hostname)) {
+      console.error("deploy: STUDIO_ORIGIN must be a separate exact non-loopback HTTPS origin");
+      process.exit(1);
+    }
+  }
 '
 [ -f src/fossil.wasm ] || { echo "deploy: src/fossil.wasm is missing; run npm run build:wasm" >&2; exit 1; }
 # The same size budget as fossil/build.sh: never deploy an oversized engine.
@@ -89,6 +98,7 @@ set --
 [ -z "${WAKE_SINK_URL:-}" ] || set -- "$@" --var "WAKE_SINK_URL:$WAKE_SINK_URL"
 [ -z "${NOTIFY_AGENT:-}" ] || set -- "$@" --var "NOTIFY_AGENT:$NOTIFY_AGENT"
 [ -z "${NOTIFY_SUBSCRIBER:-}" ] || set -- "$@" --var "NOTIFY_SUBSCRIBER:$NOTIFY_SUBSCRIBER"
+[ -z "${STUDIO_ORIGIN:-}" ] || set -- "$@" --var "STUDIO_ORIGIN:$STUDIO_ORIGIN"
 npx wrangler deploy --secrets-file "$secrets" --var "APP_ORIGIN:$APP_ORIGIN" --var "PUBLIC_ORIGIN:$PUBLIC_ORIGIN" --var "EMAIL_FROM:$EMAIL_FROM" --var 'TEST_MAIL_TRANSPORT:' \
   --var 'TEST_CLEANUP_PAUSE_MS:' --var 'TEST_CLEANUP_FAULT:' --var 'TEST_TOMBSTONE_STALE_MS:' --var 'TEST_UPLOAD_HOLD_MS:' \
   --var 'TEST_EXPIRATION_FAULT:' --var 'TEST_EXPIRATION_RETRY_MS:' \

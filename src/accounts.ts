@@ -103,6 +103,14 @@ async function sendLogin(req: Request, env: Env, user: Account, returnTo = '/', 
 function sessionCookie(req: Request, token: string, clear = false, rememberDevice = false): string {
   return `${cookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${clear ? 0 : rememberDevice ? REMEMBERED_SESSION_TTL : SESSION_TTL}${new URL(req.url).protocol==='https:' ? '; Secure' : ''}`;
 }
+export function normalizeCollection(value: unknown): { value: string | null } | { error: string } {
+  if (value === undefined || value === null) return { value: null };
+  if (typeof value !== 'string') return { error: 'collection must be a string (1–60 characters) or null' };
+  const trimmed = value.trim();
+  if (!trimmed) return { value: null };
+  if (trimmed.length > 60 || /[\u0000-\u001f\u007f]/.test(trimmed)) return { error: 'collection must be 1–60 printable characters' };
+  return { value: trimmed };
+}
 const limitOf = (url: URL) => Math.min(100,Math.max(1,Number.parseInt(url.searchParams.get('limit') ?? '25',10)||25));
 
 async function libraryResults(req: Request, env: Env, user: Account | null, admin: boolean, scope: { artifactId?:string; artifactPermission?:'read' | 'comment' | 'write'; credentialKey?:string } = {}): Promise<Response> {
@@ -130,8 +138,15 @@ async function libraryResults(req: Request, env: Env, user: Account | null, admi
   if (!admin && expiry !== 'all') return error('Invalid expiry');
   if (sort === 'relevance' && !q) return error('Relevance requires a search');
   const ownerId = (url.searchParams.get('ownerId') ?? '').slice(0,64);
+  const rawCollection = url.searchParams.get('collection');
+  let collection = '';
+  if (rawCollection !== null) {
+    const parsedCollection = normalizeCollection(rawCollection);
+    if ('error' in parsedCollection) return error(parsedCollection.error);
+    collection = parsedCollection.value ?? '';
+  }
   const cursorKind = pagination ? '' : accountLibrary ? 'library' : q ? 'search' : '';
-  const queryKey = cursorKind ? await sha256hex(JSON.stringify([searchTerms(q),sort,admin,view,status,expiry,ownerId,user?.id ?? scope.credentialKey ?? 'instance',scope.artifactId ?? '',...(accountLibrary ? [url.pathname] : [])])) : '';
+  const queryKey = cursorKind ? await sha256hex(JSON.stringify([searchTerms(q),sort,admin,view,status,expiry,ownerId,collection,user?.id ?? scope.credentialKey ?? 'instance',scope.artifactId ?? '',...(accountLibrary ? [url.pathname] : [])])) : '';
   if (cursor && cursorKind) {
     try {
       const wrapped = JSON.parse(cursor);
@@ -153,7 +168,7 @@ async function libraryResults(req: Request, env: Env, user: Account | null, admi
     } catch { return error('Invalid cursor'); }
   }
   const includeSharingSummary = accountLibrary && !req.headers.has('Authorization') && !!sessionToken(req);
-  const result = await registry(env).library(user,{admin,view,status,cursor,sort,expiry,q,ownerId,limit:pagination?.pageSize ?? limitOf(url),...(pagination ? {page:pagination.page} : {}),...scope,includeSharingSummary});
+  const result = await registry(env).library(user,{admin,view,status,cursor,sort,expiry,q,ownerId,collection,limit:pagination?.pageSize ?? limitOf(url),...(pagination ? {page:pagination.page} : {}),...scope,includeSharingSummary});
   const artifacts = result.artifacts.map(e => {
     const document = {id:e.id,slug:e.slug,title:e.title,tip:e.tip,icon:e.icon,searchIndex:e.searchIndex,...(e.search ? {search:e.search} : {}),
       createdAt:isoOrNull(e.createdAt),updatedAt:isoOrNull(e.updatedAt),expiresAt:isoOrNull(e.expiresAt),viewerUrl:`${url.origin}/v/${e.slug ?? e.id}`};
@@ -429,9 +444,12 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       }
     }
     if (artifact[2]==='manage' && method==='PATCH') {
-      const b = await smallBody(req); if (!b || !Object.keys(b).length || Object.keys(b).some(k => !['archived','ownerId','title','expiresAt'].includes(k))) return error('Invalid management request');
+      const b = await smallBody(req); if (!b || !Object.keys(b).length || Object.keys(b).some(k => !['archived','ownerId','title','expiresAt','collection','embeddable'].includes(k))) return error('Invalid management request');
       if (b.archived!==undefined && typeof b.archived!=='boolean') return error('archived must be boolean');
+      if (b.embeddable!==undefined && typeof b.embeddable!=='boolean') return error('embeddable must be boolean');
       if (b.title!==undefined && (typeof b.title!=='string' || !b.title.trim() || b.title.length>300)) return error('Title must have 1–300 characters');
+      const parsedCollection = b.collection === undefined ? undefined : normalizeCollection(b.collection);
+      if (parsedCollection && 'error' in parsedCollection) return error(parsedCollection.error);
       if (b.ownerId!==undefined) {
         if (!admin) return error('Only instance owner may transfer artifacts',403);
         const target = typeof b.ownerId==='string' ? await r.account(b.ownerId) : null;
@@ -441,7 +459,7 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       // Registry projects it for the library and access checks.
       const requested = b.expiresAt===undefined ? undefined : parseExpiration(b.expiresAt, Number.parseInt(env.MAX_TTL_SECONDS,10), Math.floor(Date.now()/1000));
       if (requested && 'error' in requested) return error(requested.error);
-      const changes = b as { archived?: boolean; ownerId?: string; title?: string };
+      const changes = b as { archived?: boolean; ownerId?: string; title?: string; embeddable?: boolean };
       const renamed = changes.title ? changes.title.trim() : null;
       // Expiration is owned by the Repo: it persists the deadline and the
       // revision naming this intent, then projects it to the library row
@@ -458,7 +476,11 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       if (requested) expiration = await env.REPO.getByName(id).setExpiration(requested.expiresAt,user.id,renamed ?? entry.title);
       if (expiration && !expiration.found) return error('Not found',404);
       if (renamed) await env.REPO.getByName(id).rename(renamed);
-      await r.manage(id,{ ...changes,...(renamed ? { title:renamed } : {}) });
+      await r.manage(id,{
+        ...changes,
+        ...(renamed ? { title:renamed } : {}),
+        ...(parsedCollection ? { collection:parsedCollection.value } : {}),
+      });
       // Each change a request makes is audited under its own kind; a combined
       // request must not lose the expiration to a rename or archive. The
       // expiration entry comes from the Repo's accepted projection instead, so
@@ -467,6 +489,8 @@ export async function accountRoutes(req: Request, env: Env): Promise<Response | 
       if (renamed) audited.push(['rename', renamed]);
       if (changes.archived !== undefined) audited.push([changes.archived ? 'archive' : 'restore', entry.title]);
       if (changes.ownerId) audited.push(['transfer', entry.title]);
+      if (parsedCollection) audited.push(['collection', renamed ?? entry.title]);
+      if (changes.embeddable !== undefined) audited.push(['embeddable', renamed ?? entry.title]);
       for (const [action, title] of audited) await r.audit(user.id, action, id, title);
       // Report the projection honestly: the deadline is durable either way, but
       // a caller should not be told the library agrees when it does not yet.

@@ -20,10 +20,14 @@ export interface Entry {
   project?: string | null;
   /** Set while the page is dormant: its storage is archived and its links serve a read-only view. */
   dormantAt?: number | null;
+  /** Optional user-defined collection/folder name (1-60 chars). */
+  collection?: string | null;
+  /** Whether the artifact's clean read link (/c/:id) may be framed in third-party embeds. */
+  embeddable?: boolean;
 }
 export type CredentialAccess = 'read' | 'full';
 export type Account = { id: string; email: string; name: string; role: 'owner' | 'member'; status: 'active' | 'invited' | 'disabled'; created_at?: number | null; signed_in_at?: number | null; credential_access?: CredentialAccess };
-type Row = { id: string; slug: string | null; title: string; created_at: number; updated_at: number; expires_at: number | null; tip: string; owner_id: string | null; archived: number; icon: string; binned_at?: number | null; bin_reason?: string | null; last_used_at?: number | null; project?: string | null; dormant_at?: number | null; dormant_hashes?: string | null };
+type Row = { id: string; slug: string | null; title: string; created_at: number; updated_at: number; expires_at: number | null; tip: string; owner_id: string | null; archived: number; icon: string; binned_at?: number | null; bin_reason?: string | null; last_used_at?: number | null; project?: string | null; dormant_at?: number | null; dormant_hashes?: string | null; collection?: string | null; embeddable?: number };
 const now = () => Math.floor(Date.now() / 1000);
 /** How long a sign-in link works, in seconds. The mail and the sign-in page state the same figure. */
 export const LOGIN_TTL = 3600;
@@ -141,6 +145,9 @@ export class Registry extends DurableObject<Env> {
     // Dormancy: when the page went dormant, and its link hashes while its Repo holds nothing.
     if (!cols.some(c => c.name === 'dormant_at')) sql.exec('ALTER TABLE artifacts ADD COLUMN dormant_at INTEGER');
     if (!cols.some(c => c.name === 'dormant_hashes')) sql.exec('ALTER TABLE artifacts ADD COLUMN dormant_hashes TEXT');
+    if (!cols.some(c => c.name === 'collection')) sql.exec('ALTER TABLE artifacts ADD COLUMN collection TEXT');
+    sql.exec('CREATE INDEX IF NOT EXISTS artifacts_collection ON artifacts(collection,updated_at DESC,id DESC)');
+    if (!cols.some(c => c.name === 'embeddable')) sql.exec('ALTER TABLE artifacts ADD COLUMN embeddable INTEGER NOT NULL DEFAULT 0');
     sql.exec(`CREATE INDEX IF NOT EXISTS artifacts_name_order ON artifacts(title COLLATE NOCASE,id);
       CREATE INDEX IF NOT EXISTS artifacts_library_order ON artifacts(updated_at DESC,id DESC);
       CREATE INDEX IF NOT EXISTS artifacts_owner ON artifacts(owner_id,archived,updated_at DESC,id DESC);
@@ -283,7 +290,7 @@ export class Registry extends DurableObject<Env> {
       // keeps its row: restoring it later reaches it by id.
       sql.exec('UPDATE artifacts SET slug = NULL WHERE slug = ?', e.slug);
     }
-    sql.exec('INSERT INTO artifacts (id,slug,title,created_at,updated_at,expires_at,tip,owner_id,icon,search_title,last_used_at,project) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', e.id,e.slug,e.title,e.createdAt,e.updatedAt,e.expiresAt,e.tip,e.ownerId ?? 'instance-owner',e.icon ?? 'document',normalizeSearchText(e.title),e.createdAt,e.project ?? null);
+    sql.exec('INSERT INTO artifacts (id,slug,title,created_at,updated_at,expires_at,tip,owner_id,icon,search_title,last_used_at,project,collection,embeddable) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', e.id,e.slug,e.title,e.createdAt,e.updatedAt,e.expiresAt,e.tip,e.ownerId ?? 'instance-owner',e.icon ?? 'document',normalizeSearchText(e.title),e.createdAt,e.project ?? null,e.collection ?? null,e.embeddable ? 1 : 0);
     return true;
   }
   async resolve(key: string): Promise<string | null> {
@@ -724,10 +731,21 @@ export class Registry extends DurableObject<Env> {
     if (permission) this.ctx.storage.sql.exec('INSERT INTO grants VALUES (?,?,?) ON CONFLICT(artifact_id,user_id) DO UPDATE SET permission=excluded.permission',id,userId,permission);
     else this.ctx.storage.sql.exec('DELETE FROM grants WHERE artifact_id=? AND user_id=?',id,userId);
   }
-  async manage(id: string, changes: { archived?: boolean; ownerId?: string; title?: string }): Promise<void> {
+  async manage(id: string, changes: { archived?: boolean; ownerId?: string; title?: string; collection?: string | null; embeddable?: boolean }): Promise<void> {
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      sql.exec('UPDATE artifacts SET archived=COALESCE(?,archived),owner_id=COALESCE(?,owner_id),title=COALESCE(?,title),search_title=COALESCE(?,search_title),updated_at=? WHERE id=?',changes.archived === undefined ? null : Number(changes.archived),changes.ownerId ?? null,changes.title ?? null,changes.title === undefined ? null : normalizeSearchText(changes.title),now(),id);
+      sql.exec(
+        'UPDATE artifacts SET archived=COALESCE(?,archived),owner_id=COALESCE(?,owner_id),title=COALESCE(?,title),search_title=COALESCE(?,search_title),collection=CASE WHEN ? THEN ? ELSE collection END,embeddable=COALESCE(?,embeddable),updated_at=? WHERE id=?',
+        changes.archived === undefined ? null : Number(changes.archived),
+        changes.ownerId ?? null,
+        changes.title ?? null,
+        changes.title === undefined ? null : normalizeSearchText(changes.title),
+        changes.collection === undefined ? 0 : 1,
+        changes.collection ?? null,
+        changes.embeddable === undefined ? null : Number(changes.embeddable),
+        now(),
+        id,
+      );
       if (changes.ownerId) sql.exec('DELETE FROM grants WHERE artifact_id=?',id);
     });
   }
@@ -851,7 +869,7 @@ export class Registry extends DurableObject<Env> {
   async star(id: string, userId: string, starred: boolean): Promise<void> {
     this.ctx.storage.sql.exec(starred ? 'INSERT OR IGNORE INTO stars VALUES (?,?)' : 'DELETE FROM stars WHERE artifact_id=? AND user_id=?',id,userId);
   }
-  async library(user: Account | null, opts: { admin: boolean; view: string; q: string; ownerId: string; status: string; cursor: string; limit: number; page?: number; sort?: 'recent' | 'name' | 'expiry' | 'relevance'; expiry?: 'all' | 'soon'; artifactId?:string; artifactPermission?:'read' | 'comment' | 'write'; includeSharingSummary?:boolean }) {
+  async library(user: Account | null, opts: { admin: boolean; view: string; q: string; ownerId: string; status: string; cursor: string; limit: number; page?: number; sort?: 'recent' | 'name' | 'expiry' | 'relevance'; expiry?: 'all' | 'soon'; collection?: string; artifactId?:string; artifactPermission?:'read' | 'comment' | 'write'; includeSharingSummary?:boolean }) {
     const principalId = user?.id ?? '';
     const instance = !user && !opts.artifactId;
     // The recycle bin lists binned pages only, and only to whoever may restore them.
@@ -883,6 +901,18 @@ export class Registry extends DurableObject<Env> {
     // only: the LIVE clause already excludes anything past its deadline.
     if (opts.expiry === 'soon') { clauses.push('a.expires_at IS NOT NULL AND a.expires_at <= ?'); args.push(now() + 7 * 86400); }
     const joins = `FROM artifacts a LEFT JOIN search_state si ON si.artifact_id=a.id ${searchJoins} LEFT JOIN accounts u ON u.id=COALESCE(a.owner_id,'instance-owner') LEFT JOIN grants g ON g.artifact_id=a.id AND g.user_id=? LEFT JOIN stars s ON s.artifact_id=a.id AND s.user_id=?`;
+    let collections: { name: string; count: number }[] | undefined;
+    if (!bin && !opts.artifactId) {
+      const colClauses = clauses.filter(clause => clause !== queryClause);
+      const colArgs = [...args.slice(terms.length)];
+      if (opts.admin && opts.status !== 'all') { colClauses.push('a.archived=?'); colArgs.push(opts.status === 'archived' ? 1 : 0); }
+      colClauses.push("a.collection IS NOT NULL AND a.collection != ''");
+      collections = this.ctx.storage.sql.exec<{ name: string; count: number }>(
+        `SELECT a.collection AS name, count(*) AS count ${joins.replace(searchJoins,'')} WHERE ${colClauses.join(' AND ')} GROUP BY a.collection ORDER BY a.collection COLLATE NOCASE ASC`,
+        ...colArgs,
+      ).toArray();
+    }
+    if (opts.collection) { clauses.push('a.collection=?'); args.push(opts.collection); }
     // The inventory's status tabs show how many are active and archived under the other filters.
     let counts: { all: number; active: number; archived: number } | undefined;
     if (opts.admin) {
@@ -965,7 +995,7 @@ export class Registry extends DurableObject<Env> {
       };
     });
     const nextCursor = more && last ? JSON.stringify(byName ? ['name',last.title,last.id] : byExpiry ? ['expiry',last.expires_at,last.id] : byRelevance ? ['relevance',last.search_score,last.updated_at,last.id] : [last.updated_at,last.id]) : null;
-    return { artifacts,total,searchCoverage,...(counts ? {counts} : {}),nextCursor,...(page === undefined ? {} : {page,pageSize:opts.limit}) };
+    return { artifacts,total,searchCoverage,...(counts ? {counts} : {}),...(collections ? {collections} : {}),nextCursor,...(page === undefined ? {} : {page,pageSize:opts.limit}) };
   }
   async audit(userId: string, action: string, id: string | null = null, title: string | null = null, target: string | null = null, details: Record<string, unknown> | null = null): Promise<void> {
     this.ctx.storage.sql.exec('INSERT INTO activity (id,actor_id,action,artifact_id,artifact_title,created_at,target,details) VALUES (?,?,?,?,?,?,?,?)',genId(),userId,action,id,title,now(),target,details ? JSON.stringify(details) : null);
@@ -1012,7 +1042,7 @@ export class Registry extends DurableObject<Env> {
 }
 /** The audit actions each Activity filter shows. */
 export const ACTIVITY_KINDS: Record<string, string[]> = {
-  artifacts: ['publish','delete','delete_forever','bin_restore','purged','dormant','woke','wake_failed','dormancy_report','rotate-comment-link','rotate-clean-link','revoke-clean-link','expired','archive','restore','rename','transfer','sharing_change','expiration'],
+  artifacts: ['publish','delete','delete_forever','bin_restore','purged','dormant','woke','wake_failed','dormancy_report','rotate-comment-link','rotate-clean-link','revoke-clean-link','expired','archive','restore','rename','transfer','sharing_change','expiration','collection','embeddable'],
   people: ['invite','invite_withdrawn','account_disabled','account_active'],
   credentials: ['credential_create','credential_revoke'],
   'sign-ins': ['sign_in'],
@@ -1050,4 +1080,4 @@ export function parseExpiration(value: unknown, maxTtl: number, secondsNow: numb
   return { expiresAt };
 }
 
-function toEntry(r: Row): Entry { return { id:r.id,slug:r.slug,title:r.title,createdAt:r.created_at,updatedAt:r.updated_at,expiresAt:r.expires_at,tip:r.tip,ownerId:r.owner_id ?? 'instance-owner',archived:!!r.archived,icon:r.icon ?? 'document',binnedAt:r.binned_at ?? null,binReason:r.bin_reason ?? null,lastUsedAt:r.last_used_at ?? null,project:r.project ?? null,dormantAt:r.dormant_at ?? null }; }
+function toEntry(r: Row): Entry { return { id:r.id,slug:r.slug,title:r.title,createdAt:r.created_at,updatedAt:r.updated_at,expiresAt:r.expires_at,tip:r.tip,ownerId:r.owner_id ?? 'instance-owner',archived:!!r.archived,icon:r.icon ?? 'document',binnedAt:r.binned_at ?? null,binReason:r.bin_reason ?? null,lastUsedAt:r.last_used_at ?? null,project:r.project ?? null,dormantAt:r.dormant_at ?? null,collection:r.collection ?? null,embeddable:!!r.embeddable }; }

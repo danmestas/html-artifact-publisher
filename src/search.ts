@@ -65,6 +65,105 @@ export async function htmlSearchDocument(html: string): Promise<{ text:string; p
   await rewriter.transform(new Response(html)).arrayBuffer();
   return { text:decodeEntities(text).replace(/\s+/g, ' ').trim().slice(0, SEARCH_LIMITS.text),partial:dynamic || text.length >= SEARCH_LIMITS.text };
 }
+
+/**
+ * Extract human-searchable text from Pikchr diagram source: quoted string
+ * labels, named object identifiers (`Name:`), and comments (including
+ * `# @slide`, `# @step`, `# @note`, `# @focus` directives). Bounded to
+ * SEARCH_LIMITS.text without backtracking regexes.
+ */
+export function pikchrSearchDocument(source: string): { text: string; partial: boolean } {
+  const parts: string[] = [];
+  let len = 0;
+  let truncated = false;
+  const push = (raw: string) => {
+    const cleaned = raw.replace(/\s+/g, ' ').trim();
+    if (!cleaned) return;
+    if (len >= SEARCH_LIMITS.text) { truncated = true; return; }
+    const sep = parts.length ? 1 : 0;
+    const room = SEARCH_LIMITS.text - len - sep;
+    if (room <= 0) { truncated = true; return; }
+    if (cleaned.length > room) {
+      parts.push(cleaned.slice(0, room));
+      len = SEARCH_LIMITS.text;
+      truncated = true;
+    } else {
+      parts.push(cleaned);
+      len += sep + cleaned.length;
+    }
+  };
+  let i = 0;
+  let stmtStart = true;
+  const n = source.length;
+  while (i < n && !truncated) {
+    const ch = source[i]!;
+    if (ch === '"') {
+      i++;
+      let out = '';
+      while (i < n) {
+        const c = source[i]!;
+        if (c === '\\' && i + 1 < n) {
+          const next = source[i + 1]!;
+          out += next === 'n' || next === 'r' || next === 't' ? ' ' : next;
+          i += 2;
+        } else if (c === '"') {
+          i++;
+          break;
+        } else {
+          out += c;
+          i++;
+        }
+      }
+      push(out);
+      stmtStart = false;
+      continue;
+    }
+    if (ch === '#' || (ch === '/' && source[i + 1] === '/')) {
+      i += ch === '#' ? 1 : 2;
+      const start = i;
+      while (i < n && source[i] !== '\n') i++;
+      const line = source.slice(start, i).trim().replace(/^@(?:slide|step|note|focus)\b\s*/i, '');
+      push(line);
+      stmtStart = true;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      i += 2;
+      const start = i;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      push(source.slice(start, i));
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    if (ch === '\n' || ch === ';' || ch === '{' || ch === '}') {
+      stmtStart = true;
+      i++;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (stmtStart && ch >= 'A' && ch <= 'Z') {
+      const start = i;
+      i++;
+      while (i < n && /[A-Za-z0-9_]/.test(source[i]!)) i++;
+      let j = i;
+      while (j < n && (source[j] === ' ' || source[j] === '\t')) j++;
+      if (source[j] === ':') {
+        push(source.slice(start, i));
+        i = j + 1;
+        stmtStart = false;
+        continue;
+      }
+      stmtStart = false;
+      continue;
+    }
+    stmtStart = false;
+    i++;
+  }
+  return { text: parts.join(' ').trim().slice(0, SEARCH_LIMITS.text), partial: truncated };
+}
 export function searchChunks(path: string, text: string): SearchChunk[] {
   const chunks: SearchChunk[] = [];
   for (let start = 0; start < text.length; start += SEARCH_LIMITS.chunk - 320) chunks.push({ path, text: text.slice(start, start + SEARCH_LIMITS.chunk) });

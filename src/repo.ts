@@ -13,7 +13,7 @@ import { GUEST_DISCUSSION, GUEST_TTL, guestAuthor } from './guest';
 import { ticketTitle, type ticketChange } from './ticket-body';
 import { ticketAuthor } from './ticket-author';
 import type { DiscussionContext, DiscussionQuery } from './discussion';
-import { htmlSearchDocument, searchChunks, SEARCH_LIMITS, type SearchChunk, type SearchStatus } from './search';
+import { htmlSearchDocument, pikchrSearchDocument, searchChunks, SEARCH_LIMITS, type SearchChunk, type SearchStatus } from './search';
 import { externalRef } from './blobs';
 import { SearchSource } from './search-source';
 import { binSeconds } from './registry';
@@ -260,16 +260,16 @@ export class Repo extends DurableObject<Env> {
       // not every file). raw(at) verifies each candidate against the current tree.
       // A historical oversize or too many candidates conservatively means partial.
       const paths = this.ctx.storage.sql.exec<{ path:string; bytes:number | null }>(`SELECT f.name AS path,max(b.size) AS bytes FROM filename f LEFT JOIN mlink m ON m.fnid=f.fnid LEFT JOIN blob b ON b.rid=m.fid
-        WHERE lower(f.name) LIKE '%.html' OR lower(f.name) LIKE '%.htm' GROUP BY f.name
-        ORDER BY (lower(f.name)='index.html') DESC,f.name LIMIT ?`,SEARCH_LIMITS.files + 1).toArray();
+        WHERE lower(f.name) LIKE '%.html' OR lower(f.name) LIKE '%.htm' OR lower(f.name) LIKE '%.pikchr' GROUP BY f.name
+        ORDER BY (lower(f.name)='index.html') DESC,(lower(f.name) LIKE '%.pikchr') DESC,f.name LIMIT ?`,SEARCH_LIMITS.files + 1).toArray();
       const chunks: SearchChunk[] = [];
       const source = new SearchSource(this.ctx.storage);
-      let partial = paths.length > SEARCH_LIMITS.files, bytes = 0, textBytes = 0, htmlFiles = 0;
+      let partial = paths.length > SEARCH_LIMITS.files, bytes = 0, textBytes = 0, indexedFiles = 0;
       for (const file of paths.slice(0, SEARCH_LIMITS.files)) {
         if (file.bytes === null || file.bytes < 0 || file.bytes > SEARCH_LIMITS.fileBytes) { partial = true; continue; }
         const raw = await source.read<{ data:string }>({ op:'raw',path:file.path,at:tip });
         if (!raw.ok || !raw.result) { partial = true; continue; }
-        htmlFiles++;
+        indexedFiles++;
         let data = b64decode(raw.result.data);
         const pointer = externalRef(data);
         if (pointer) {
@@ -284,14 +284,17 @@ export class Repo extends DurableObject<Env> {
         }
         bytes += data.byteLength;
         if (bytes > SEARCH_LIMITS.totalBytes || textBytes >= SEARCH_LIMITS.text) { partial = true; break; }
-        const extracted = await htmlSearchDocument(new TextDecoder('utf-8',{ fatal:true,ignoreBOM:false }).decode(data));
+        const decoded = new TextDecoder('utf-8',{ fatal:true,ignoreBOM:false }).decode(data);
+        const extracted = file.path.toLowerCase().endsWith('.pikchr')
+          ? pikchrSearchDocument(decoded)
+          : await htmlSearchDocument(decoded);
         const text = extracted.text;
         if (extracted.partial || textBytes + text.length > SEARCH_LIMITS.text) partial = true;
         const kept = text.slice(0,SEARCH_LIMITS.text - textBytes);
         textBytes += kept.length;
         chunks.push(...searchChunks(file.path,kept));
       }
-      const status: SearchStatus = partial ? 'partial' : htmlFiles && chunks.length ? 'complete' : 'unsupported';
+      const status: SearchStatus = partial ? 'partial' : indexedFiles && chunks.length ? 'complete' : 'unsupported';
       this.ensureTable();
       if (!this.meta() || this.ctx.storage.sql.exec<{ search_revision:number }>('SELECT search_revision FROM _artifact LIMIT 1').toArray()[0]?.search_revision !== version) return false;
       await this.env.REGISTRY.getByName('registry').projectSearch({ id:m.id,version,status,chunks });

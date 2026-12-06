@@ -1,5 +1,5 @@
 // Shared by browser and Worker: a sign-in return is navigation, never access.
-const LIBRARY_KEYS = new Set(['view', 'q', 'sort', 'ownerId', 'status', 'expiry', 'kind', 'n', 'page', 'pageSize', 'layout']);
+const LIBRARY_KEYS = new Set(['view', 'q', 'sort', 'ownerId', 'status', 'expiry', 'kind', 'n', 'page', 'pageSize', 'layout', 'collection']);
 
 /**
  * A discussion reference from `?thread=`: a ticket uuid, 40 or 64 lowercase
@@ -23,6 +23,12 @@ export function safeReturnTo(value) {
       const version = /^#@[a-f0-9]{6,64}$/.test(url.hash) ? url.hash : '';
       const thread = threadRef(url.searchParams.get('thread'));
       return url.pathname + (thread ? `?thread=${thread}` : '') + version;
+    }
+    if (url.pathname === '/studio' || url.pathname === '/studio/') {
+      const query = new URLSearchParams();
+      const artifact = url.searchParams.get('artifact');
+      if (artifact && /^[A-Za-z0-9_-]{1,64}$/.test(artifact)) query.set('artifact', artifact);
+      return '/studio/' + (query.size ? '?' + query.toString() : '');
     }
     if (url.pathname !== '/') return '/';
     const query = new URLSearchParams();

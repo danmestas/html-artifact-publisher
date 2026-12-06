@@ -48,7 +48,7 @@
 import { Repo } from './repo';
 import { preview } from './preview';
 import { publicationRoutes } from './publications';
-import { accountRoutes, artifactCaller, csrf, identity, readBody } from './accounts';
+import { accountRoutes, artifactCaller, csrf, identity, normalizeCollection, readBody } from './accounts';
 import { Registry, testHooks, type Entry } from './registry';
 import { wakeDormant, dormantRole, dormantView, runDormancy } from './dormant';
 import {
@@ -546,6 +546,8 @@ interface CreateBody {
   files?: Record<string, string>;
   cleanLink?: boolean;
   project?: string | null;
+  collection?: string | null;
+  embeddable?: boolean;
 }
 
 /** A project names the repository a page came from (owner/name); anything else is refused. */
@@ -564,6 +566,9 @@ async function handleCreate(req: Request, env: Env): Promise<Response> {
   }
   if (!validIcon(b.icon)) return json({ error: `icon must be null or one of: ${ICON_NAMES.join(', ')}` }, 400);
   if (!validProject(b.project)) return json({ error: PROJECT_ERROR }, 400);
+  const parsedCollection = normalizeCollection(b.collection);
+  if ('error' in parsedCollection) return json({ error: parsedCollection.error }, 400);
+  if (b.embeddable !== undefined && typeof b.embeddable !== 'boolean') return json({ error: 'embeddable must be boolean' }, 400);
   const pointers = pointersIn(b.files);
   const shas = Object.values(pointers).map(p => p.sha256);
   const missing = await missingBlobs(env, pointers, await registry(env).allowedBlobs('', [principal(actor)], shas));
@@ -577,7 +582,7 @@ async function handleCreate(req: Request, env: Env): Promise<Response> {
   const writeToken = genToken();
   const cleanToken = b.cleanLink === true ? genToken() : '';
 
-  if (!(await registry(env).add({ id, slug: b.slug ?? null, title, createdAt: now, updatedAt: now, expiresAt, tip: '', ownerId: actor.user?.id ?? 'instance-owner', icon: b.icon ?? 'document', project: b.project ?? null }))) {
+  if (!(await registry(env).add({ id, slug: b.slug ?? null, title, createdAt: now, updatedAt: now, expiresAt, tip: '', ownerId: actor.user?.id ?? 'instance-owner', icon: b.icon ?? 'document', project: b.project ?? null, collection: parsedCollection.value, embeddable: b.embeddable === true }))) {
     return json({ error: 'Slug already in use' }, 409);
   }
   // The Repo indexes only blobs already authorized for this artifact. Retain
@@ -620,6 +625,7 @@ async function handleList(req: Request, env: Env): Promise<Response> {
   const entries = actor.legacy ? await registry(env).list(limit) : (await registry(env).library(actor.user!, { admin: false, view: 'all', status: 'active', cursor: '', q: '', ownerId: '', limit })).artifacts;
   const artifacts = entries.map(e => ({
     id: e.id, title: e.title, tip: e.tip, icon: e.icon ?? 'document',
+    collection: e.collection ?? null, embeddable: !!e.embeddable,
     createdAt: isoOrNull(e.createdAt), updatedAt: isoOrNull(e.updatedAt), expiresAt: isoOrNull(e.expiresAt),
     viewerUrl: `${origin}/v/${e.slug ?? e.id}`,
   }));
@@ -655,7 +661,7 @@ async function serveDormant(req: Request, env: Env, entry: Entry, rest: string, 
     if (url.searchParams.has('tip')) return json({ tip });
     if (role === 'clean') return json({ id, title: entry.title, icon: entry.icon ?? 'document', role, tip, canComment: false, canModerate: false, guestDiscussion: false, dormant: true });
     return json({
-      ...view.info, id, title: entry.title, icon: entry.icon ?? 'document', role, expiresAt: null, canManage,
+      ...view.info, id, title: entry.title, icon: entry.icon ?? 'document', collection: entry.collection ?? null, embeddable: !!entry.embeddable, role, expiresAt: null, canManage,
       // A comment link or the edit link may still comment: posting wakes the page.
       canComment: role === 'comment' || role === 'write', canModerate: role === 'comment' || role === 'write',
       guestDiscussion: false, attached: null, dormant: true, dormantAt: isoOrNull(entry.dormantAt ?? null),
@@ -777,7 +783,7 @@ async function artifactRequest(req: Request, env: Env, ctx: ExecutionContext, id
         stub.op(who, { op: 'uvGet', name: ATTACHED_FILE }) as Promise<FossilReply<{ data: string | null }>>,
       ]);
       return json({
-        id, title: meta?.title, icon: entry?.icon ?? 'document', role, expiresAt: isoOrNull(meta?.expiresAt ?? null), ...r.result, canManage,
+        id, title: meta?.title, icon: entry?.icon ?? 'document', collection: entry?.collection ?? null, embeddable: !!entry?.embeddable, role, expiresAt: isoOrNull(meta?.expiresAt ?? null), ...r.result, canManage,
         // A read-link holder (or a read-role account) may discuss as a guest;
         // moderation stays with the existing comment and edit roles.
         canComment: role !== 'read' || !(await stub.guestByToken(guestToken(req) ? await sha256hex(guestToken(req)) : ''))?.blocked,
@@ -1164,11 +1170,12 @@ async function handleViewer(req: Request, env: Env, assetPath = '/viewer', prefi
     .on('head', { element: el => void el.append(`${metadata}\n<link rel="icon" type="image/svg+xml" href="${escape(favicon)}">`, { html: true }) })
     .on('body', { element: el => void el.prepend(clean ? '' : agentNote(origin, key), { html: true }) })
     .transform(shell);
+  const allowEmbed = clean && !!meta && !!entry?.embeddable;
   return new Response(req.method === 'HEAD' ? null : page.body, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
-      'X-Frame-Options': 'DENY',
+      ...(allowEmbed ? {} : { 'X-Frame-Options': 'DENY' }),
       'Content-Security-Policy': [
         "default-src 'none'",
         // Pages may compile their own WebAssembly (sql.js, image codecs, ...). It
@@ -1183,11 +1190,92 @@ async function handleViewer(req: Request, env: Env, assetPath = '/viewer', prefi
         'frame-src blob:',
         "object-src 'none'",
         "base-uri 'none'",
-        ...(clean ? ["frame-ancestors 'none'"] : []),
+        ...(clean ? [allowEmbed ? 'frame-ancestors *' : "frame-ancestors 'none'"] : []),
       ].join('; '),
       ...secHeaders(),
     },
   });
+}
+
+function studioOrigin(env: Env): URL | null {
+  const raw = (env as unknown as Record<string, string | undefined>).STUDIO_ORIGIN;
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.origin !== raw || u.username || u.password) return null;
+    const loopback = u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
+    return u.protocol === 'https:' || loopback ? u : null;
+  } catch { return null; }
+}
+
+/**
+ * Same-origin mount for Pikchr Studio at /studio/*.
+ * Fetches static assets from STUDIO_ORIGIN without forwarding session cookies
+ * or credentials, and stamps this origin's CSP and framing headers.
+ */
+async function handleStudio(req: Request, env: Env): Promise<Response> {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return new Response('Method Not Allowed', { status: 405, headers: secHeaders() });
+  const origin = studioOrigin(env);
+  if (!origin) return new Response('Not Found', { status: 404, headers: secHeaders() });
+  const url = new URL(req.url);
+  if (origin.origin === url.origin) return new Response('Studio upstream misconfigured', { status: 502, headers: secHeaders() });
+  if (url.pathname === '/studio') {
+    return new Response(null, { status: 308, headers: { Location: `/studio/${url.search}`, 'Cache-Control': 'no-store', ...secHeaders() } });
+  }
+  const subpath = url.pathname.slice('/studio'.length);
+  if (!subpath.startsWith('/') || /[\0\\]/.test(subpath) || /%(?:00|2e%2e|2f|5c)/i.test(subpath)) {
+    return new Response('Bad Request', { status: 400, headers: secHeaders() });
+  }
+  let decoded: string;
+  try { decoded = decodeURIComponent(subpath); } catch { return new Response('Bad Request', { status: 400, headers: secHeaders() }); }
+  if (decoded.split('/').includes('..') || /[\0\\]/.test(decoded)) {
+    return new Response('Bad Request', { status: 400, headers: secHeaders() });
+  }
+  const upstreamUrl = new URL(subpath + url.search, origin);
+  if (upstreamUrl.origin !== origin.origin) return new Response('Bad Request', { status: 400, headers: secHeaders() });
+  const fwdHeaders = new Headers();
+  for (const h of ['accept', 'if-none-match', 'if-modified-since']) {
+    const v = req.headers.get(h);
+    if (v) fwdHeaders.set(h, v);
+  }
+  let upstream: Response;
+  try {
+    upstream = await fetch(upstreamUrl.toString(), { method: req.method, headers: fwdHeaders, redirect: 'manual' });
+  } catch {
+    return new Response('Studio upstream unavailable', { status: 502, headers: secHeaders() });
+  }
+  const headers = new Headers(secHeaders());
+  if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+    void upstream.body?.cancel();
+    const loc = upstream.headers.get('Location');
+    if (!loc) return new Response('Studio upstream error', { status: 502, headers });
+    try {
+      const target = new URL(loc, upstreamUrl);
+      if (target.origin !== origin.origin) return new Response('Studio upstream error', { status: 502, headers });
+      headers.set('Location', `/studio${target.pathname}${target.search}`);
+      headers.set('Cache-Control', 'no-store');
+      return new Response(null, { status: upstream.status, headers });
+    } catch {
+      return new Response('Studio upstream error', { status: 502, headers });
+    }
+  }
+  for (const h of ['content-type', 'etag', 'last-modified', 'cache-control']) {
+    const v = upstream.headers.get(h);
+    if (v) headers.set(h, v);
+  }
+  const ct = (upstream.headers.get('content-type') ?? '').toLowerCase();
+  const isHtml = ct.startsWith('text/html');
+  const embedRoute = isHtml && /^\/(?:view|embed)(?:\.html)?$/.test(subpath);
+  if (isHtml) headers.set('Cache-Control', 'no-store');
+  if (!embedRoute) headers.set('X-Frame-Options', 'DENY');
+  headers.set('Content-Security-Policy', embedRoute
+    ? "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors *"
+    : "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
+  if (req.method === 'HEAD' || upstream.status === 304) {
+    void upstream.body?.cancel();
+    return new Response(null, { status: upstream.status, headers });
+  }
+  return new Response(upstream.body, { status: upstream.status, headers });
 }
 
 // ─── Entry point ─────────────────────────────────────────────────────────────
@@ -1271,6 +1359,7 @@ export default {
       return handleSync(req, env, ctx, id);
     }
 
+    if (path === '/studio' || path.startsWith('/studio/')) return handleStudio(req, env);
     if ((method === 'GET' || method === 'HEAD') && /^\/v\/[A-Za-z0-9_-]{1,64}$/.test(path)) return handleViewer(req, env);
     if ((method === 'GET' || method === 'HEAD') && /^\/c\/[A-Za-z0-9_-]{1,64}$/.test(path)) return handleViewer(req, env, '/clean', '/c/');
 

@@ -61,3 +61,13 @@ test('chosen library expiry ordering survives the sign-in round trip', () => {
     assert.equal(safeReturnTo(login.searchParams.get('returnTo')), destination);
   }
 });
+
+test('studio and collection return destinations survive sign-in without leaking capabilities', () => {
+  assert.equal(safeReturnTo('/studio'), '/studio/');
+  assert.equal(safeReturnTo('/studio/'), '/studio/');
+  assert.equal(safeReturnTo('/studio/?artifact=abc_123'), '/studio/?artifact=abc_123');
+  assert.equal(safeReturnTo('/studio/?artifact=abc_123&token=secret#cap'), '/studio/?artifact=abc_123');
+  assert.equal(safeReturnTo('/studio/?artifact=bad/id'), '/studio/');
+  assert.equal(safeReturnTo('/studio/other'), '/');
+  assert.equal(safeReturnTo('/?collection=Architecture&view=mine'), '/?collection=Architecture&view=mine');
+});

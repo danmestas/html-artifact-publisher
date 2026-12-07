@@ -5,6 +5,7 @@ import { ACTIVITY_KINDS, binSeconds, LOGIN_TTL, LOGIN_CODE_TTL, SESSION_TTL, REM
 import { safeReturnTo } from '../public/auth-return.js';
 import { genId, genToken, isoOrNull, sha256hex, timingSafeEqual } from './util';
 import { wakeDormant, dormantRole, dormancySettings, runDormancy } from './dormant';
+import { hasMailTransport, sendMail } from './mail-transport';
 
 export const registry = (env: Env) => env.REGISTRY.getByName('registry');
 export const publicUser = (u: Account) => ({ id:u.id,email:u.email,name:u.name,role:u.role });
@@ -80,7 +81,7 @@ function loginCode(): string {
 }
 async function sendLogin(req: Request, env: Env, user: Account, returnTo = '/', challenge?: string): Promise<Response> {
   const origin = appOrigin(env);
-  if (!origin || (!testMail(req,env) && (!env.EMAIL_FROM || !env.EMAIL))) return error('Email sign-in is not configured',503);
+  if (!origin || (!testMail(req,env) && (!env.EMAIL_FROM || !hasMailTransport(env)))) return error('Email sign-in is not configured',503);
   const token = genToken(); const hash = await sha256hex(token);
   const target = safeReturnTo(returnTo);
   const code = challenge ? loginCode() : undefined;
@@ -92,7 +93,7 @@ async function sendLogin(req: Request, env: Env, user: Account, returnTo = '/', 
   if (testMail(req,env)) return json({ ok:true,loginUrl,...(code ? { loginCode:code } : {}) });
   try {
     const alternative = code ? `\n\nOr enter this code in the browser where you requested it: ${code}\nThe code works for ${LOGIN_CODE_TTL/60} minutes, with at most five attempts.` : '';
-    await env.EMAIL.send({ from:env.EMAIL_FROM,to:user.email,subject:target.startsWith('/v/') ? 'Sign in to open your artifact' : 'Sign in to your artifact library',text:`Use this one-time link within ${LOGIN_TTL/60} minutes:\n${loginUrl}${alternative}\n\nIf you did not request this, ignore this message.` });
+    await sendMail(env,{ from:env.EMAIL_FROM,to:user.email,subject:target.startsWith('/v/') ? 'Sign in to open your artifact' : 'Sign in to your artifact library',text:`Use this one-time link within ${LOGIN_TTL/60} minutes:\n${loginUrl}${alternative}\n\nIf you did not request this, ignore this message.` });
   } catch {
     // Invalidate a failed delivery; do not reveal provider errors or tokens.
     await registry(env).discardLogin(hash);

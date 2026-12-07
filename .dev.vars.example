@@ -8,7 +8,11 @@ WAKE_SINK_SECRET=
 OWNER_EMAIL=
 # Exact external origin, no trailing slash. Login links never use request Host.
 APP_ORIGIN=http://localhost:8787
-# Onboard this sender domain in Cloudflare Email Service before production use.
+# Sender address for sign-in links (Cloudflare Email Service, Resend, or webhook relay).
 EMAIL_FROM=library@example.com
+# Optional: Resend API key for outbound sign-in email (takes precedence over webhook and Cloudflare EMAIL).
+RESEND_API_KEY=
+# Optional: Bearer token for EMAIL_WEBHOOK_URL when using a generic HTTPS email relay.
+EMAIL_WEBHOOK_TOKEN=
 # Isolated loopback tests only; empty in normal development and production.
 TEST_MAIL_TRANSPORT=

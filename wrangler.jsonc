@@ -36,8 +36,9 @@
     { "tag": "v1", "new_sqlite_classes": ["Repo", "Registry"] }
   ],
 
-  // BEARER_TOKEN is a secret — set it with: wrangler secret put BEARER_TOKEN
-  // WAKE_SINK_SECRET and NOTIFY_API_KEY (both optional) are secrets too.
+  // BEARER_TOKEN is a secret. Set it with: wrangler secret put BEARER_TOKEN
+  // WAKE_SINK_SECRET, NOTIFY_API_KEY, RESEND_API_KEY and EMAIL_WEBHOOK_TOKEN
+  // (all optional) are secrets too.
 
   "send_email": [{ "name": "EMAIL" }],
 
@@ -53,6 +54,10 @@
     // Optional Pikchr Studio static origin mounted same-origin at /studio/*.
     "STUDIO_ORIGIN": "",
     "EMAIL_FROM": "",
+    // Optional HTTPS email relay for non-Cloudflare or custom mail transports.
+    // RESEND_API_KEY (secret) takes precedence when set; EMAIL_WEBHOOK_TOKEN
+    // (optional secret) adds Bearer auth. Falls back to the EMAIL binding.
+    "EMAIL_WEBHOOK_URL": "",
     // Never enable outside an isolated localhost test server.
     "TEST_MAIL_TRANSPORT": "",
     // Fault-injection hooks for the expiration convergence tests. Blank in every

@@ -1,0 +1,92 @@
+{
+  // Self-hosted workerd cluster template (celld lineage) for
+  // html-artifact-publisher. Deploy the isolated artifact-pages public worker
+  // separately using wrangler.public.jsonc so it never inherits assets,
+  // Durable Object migrations, or cron triggers.
+  // Copy and replace the example origins, bucket name, and cluster endpoints.
+  //
+  // Required secrets (supply through your cluster secret store or env):
+  //   BEARER_TOKEN        Instance owner API token (openssl rand -hex 32)
+  //   OWNER_EMAIL         Instance owner lowercase email address
+  //   WAKE_SINK_SECRET    NATS auth_token or user:password for dagnats
+  //
+  // Outbound sign-in email secrets (pick one transport):
+  //   RESEND_API_KEY      Resend API key (takes precedence when set)
+  //   EMAIL_WEBHOOK_TOKEN Optional Bearer token for EMAIL_WEBHOOK_URL
+  "name": "html-artifact-publisher",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-23",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Nightly dormancy pass (src/dormant.ts runDormancy) at 03:17 UTC.
+  "triggers": { "crons": ["17 3 * * *"] },
+
+  // Viewer shell and static assets served directly by the Worker.
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/", "/login", "/api/*", "/r/*", "/v/*", "/c/*", "/p/*", "/studio", "/studio/*", "/healthz"]
+  },
+
+  // go-libfossil engine built by `npm run build:wasm`.
+  "rules": [{ "type": "CompiledWasm", "globs": ["**/*.wasm"] }],
+
+  // SQLite-backed Durable Objects hosted by the workerd cluster.
+  "durable_objects": {
+    "bindings": [
+      { "name": "REPO", "class_name": "Repo" },
+      { "name": "REGISTRY", "class_name": "Registry" }
+    ]
+  },
+
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Repo", "Registry"] }
+  ],
+
+  // Map the BLOBS binding to an S3-compatible bucket (Garage, MinIO, Ceph RGW,
+  // or R2) in your workerd/celld runtime configuration. Add a 24-hour object
+  // expiry rule on the `tmp/` prefix to clean up abandoned uploads.
+  "r2_buckets": [
+    { "binding": "BLOBS", "bucket_name": "html-artifact-publisher-blobs" }
+  ],
+
+  // No `send_email` binding here: self-hosted workerd sends sign-in links
+  // through RESEND_API_KEY or EMAIL_WEBHOOK_URL (see src/mail-transport.ts).
+
+  "vars": {
+    // Exact external HTTPS origin for the signed-in app (no trailing slash).
+    "APP_ORIGIN": "https://artifacts.example.com",
+    // Separate exact HTTPS origin for artifact-pages public snapshots.
+    "PUBLIC_ORIGIN": "https://pages.example.com",
+    // Optional separate Pikchr Studio origin mounted at /studio/*.
+    "STUDIO_ORIGIN": "",
+    // Verified sender address accepted by Resend or your mail webhook relay.
+    "EMAIL_FROM": "artifacts@example.com",
+    // HTTPS webhook relay for outbound sign-in email (leave empty if using RESEND_API_KEY).
+    "EMAIL_WEBHOOK_URL": "https://mail-relay.internal.example.com/send",
+    // Always empty outside isolated localhost test runs.
+    "TEST_MAIL_TRANSPORT": "",
+    "TEST_EXPIRATION_FAULT": "",
+    "TEST_EXPIRATION_RETRY_MS": "",
+    "TEST_EXPIRATION_HOLD_REVISION": "",
+    "TEST_EXPIRATION_HOLD_MS": "",
+    "TEST_EXPIRATION_STATE": "",
+    "TEST_EXPIRATION_SETTLE_MS": "",
+    "TEST_EXPIRATION_ALARM_HOLD_MS": "",
+    "MAX_TTL_SECONDS": "2592000",
+    "DEFAULT_TTL_SECONDS": "0",
+    "BIN_SECONDS": "2592000",
+    "DORMANCY_MODE": "report",
+    "DORMANCY_QUIET_SECONDS": "5184000",
+    "MAX_PAYLOAD_BYTES": "10485760",
+    "MAX_BLOB_BYTES": "100000000",
+    "MAX_ATTACHMENT_BYTES": "200000000",
+    "MAX_ATTACHMENTS": "100",
+    // NATS wake sink targeting dagnats over TLS WebSocket.
+    "WAKE_SINK_KIND": "nats",
+    "WAKE_SINK_URL": "wss://nats.internal.example.com:443",
+    "NOTIFY_URL": "",
+    "NOTIFY_AGENT": "",
+    "NOTIFY_SUBSCRIBER": ""
+  }
+}

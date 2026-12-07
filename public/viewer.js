@@ -17,6 +17,7 @@ import { pagePins } from './page-pins.js';
 import { pageAppearance } from './page-appearance.js';
 import { backdropColor, pageBackdrop, chooseCanvas } from './backdrop.js';
 import { COPY_MAX_BYTES, COPY_PRINT_CSS, pageRenderedCopy, prepareRenderedCopy, printRenderedCopy } from './rendered-copy.js';
+import { artifactNavigationTarget, pageArtifactLinks, rewriteArtifactLinks } from './artifact-links.js';
 import { safeReturnTo, signinUrl, threadRef } from './auth-return.js';
 import { createDraftStore } from './comment-drafts.js';
 
@@ -514,18 +515,6 @@ const RUNTIME = `(function(){
       list: function () { return call('dataList'); }
     }
   };
-  document.addEventListener('click', function (e) {
-    var a = e.target.closest && e.target.closest('a[href]');
-    if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    var h = a.getAttribute('href') || '';
-    if (h.charAt(0) !== '#' || h === '#') return;
-    var id; try { id = decodeURIComponent(h.slice(1)); } catch (_) { id = h.slice(1); }
-    var t = document.getElementById(id);
-    if (!t) return;
-    e.preventDefault();
-    try { history.pushState(null, '', h); } catch (_) {}
-    t.scrollIntoView({ block: 'start' });
-  }, true);
 })();
 (${pagePins})(${findQuotes}, ${anchorFor}, ${encodePointAnchor}, ${decodePointAnchor}, ${pageContext});
 (${pageBackdrop})(${chooseCanvas}, ${backdropColor});`;
@@ -587,6 +576,7 @@ async function render() {
   }
   for (const el of doc.querySelectorAll('style')) el.textContent = urls(el.textContent, entry);
   for (const el of doc.querySelectorAll('[style]')) el.setAttribute('style', urls(el.getAttribute('style'), entry));
+  rewriteArtifactLinks(doc, location.origin);
   await renderDiagrams(doc, NONCE);
   await embedFonts(doc, NONCE);
   if (run !== renders) return;
@@ -605,7 +595,7 @@ async function render() {
   // original root theme so System can restore it without changing saved files.
   const theme = document.documentElement.dataset.theme;
   const preference = theme === 'light' || theme === 'dark' ? theme : 'system';
-  runtime.textContent = `(${pageAppearance})(${JSON.stringify(preference)});\n(${pageRenderedCopy})(${run});\n${RUNTIME}`;
+  runtime.textContent = `(${pageAppearance})(${JSON.stringify(preference)});\n(${pageRenderedCopy})(${run});\n(${pageArtifactLinks})(${JSON.stringify(location.origin)}, ${run});\n${RUNTIME}`;
   doc.head.prepend(runtime);
   if (frameUrl) URL.revokeObjectURL(frameUrl);
   frameUrl = URL.createObjectURL(new Blob(['<!DOCTYPE html>\n' + doc.documentElement.outerHTML], { type: 'text/html' }));
@@ -3780,6 +3770,12 @@ addEventListener('message', event => {
     // Same-frame scripts can forge a message during an unrelated click. A
     // parent-owned confirmation, not activation alone, authorizes the action.
     confirmRenderedCopy(d.action);
+  } else if (d?.__artifactNavigate === 1 && event.source === $('frame').contentWindow && d.render === renders
+    && navigator.userActivation.isActive && !placing) {
+    const target = artifactNavigationTarget(d.href, location.origin);
+    if (!target) return;
+    if (hasUnsavedWork() && !confirm('Leave this artifact? Unsaved comment drafts and open forms will be lost.')) return;
+    location.assign(target);
   }
 });
 function confirmRenderedCopy(action) {

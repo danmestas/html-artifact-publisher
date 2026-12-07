@@ -93,8 +93,9 @@ test('clean read link is opt-in, server-enforced view-only on latest tip, and bl
     const csp = shell.headers.get('Content-Security-Policy');
     assert.match(csp, /frame-ancestors 'none'/);
     assert.match(csp, /script-src 'self' 'nonce-/);
-    assert.match(shell.text, /sandbox="allow-scripts allow-forms allow-modals allow-popups"/);
+    assert.match(shell.text, /sandbox="allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox"/);
     assert.ok(!/allow-same-origin/.test(shell.text));
+    assert.ok(!/allow-top-navigation/.test(shell.text));
     for (const forbidden of ['id="bar"', 'id="inspector"', 'id="shareBtn"', 'id="shellSignin"', 'id="versionBtn"', 'id="commentsBtn"']) {
       assert.ok(!shell.text.includes(forbidden), `/c/ shell must not include ${forbidden}`);
     }

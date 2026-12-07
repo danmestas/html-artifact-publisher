@@ -33,8 +33,9 @@ export async function frameEval(cdpUrl) {
   async function attach(wanted) {
     // A sandboxed frame may run in its own process (its own target) or in the viewer's.
     const { targetInfos } = await call('Target.getTargets');
-    const target = targetInfos.find(t => t.type === 'iframe' && t.url.startsWith('blob:'))
-      ?? targetInfos.find(t => t.type === 'page' && t.url.includes('/v/'));
+    const target = targetInfos.find(t => t.type === 'iframe' && wanted(t))
+      ?? targetInfos.find(t => t.type === 'iframe' && t.url.startsWith('blob:'))
+      ?? targetInfos.find(t => t.type === 'page' && (t.url.includes('/v/') || t.url.includes('/c/')));
     if (!target) throw new Error('no viewer page');
     const { sessionId } = await call('Target.attachToTarget', { targetId: target.targetId, flatten: true });
     await call('Runtime.enable', {}, sessionId);
@@ -48,7 +49,7 @@ export async function frameEval(cdpUrl) {
     /** Native input on the viewer target, including OOPIF hit testing. */
     async click(x, y) {
       const { targetInfos } = await call('Target.getTargets');
-      const target = targetInfos.find(t => t.type === 'page' && t.url.includes('/v/'));
+      const target = targetInfos.find(t => t.type === 'page' && (t.url.includes('/v/') || t.url.includes('/c/')));
       if (!target) throw new Error('no viewer page');
       const { sessionId } = await call('Target.attachToTarget', { targetId: target.targetId, flatten: true });
       try {

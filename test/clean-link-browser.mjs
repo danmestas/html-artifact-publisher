@@ -320,3 +320,155 @@ test('signed-in owner can generate every link type in both logged-in and view-on
     rmSync(state, { recursive: true, force: true });
   }
 });
+
+test('links from one artifact to another work in same tab, new unsandboxed tab, clean view, and signed-in mode', { timeout: 120000 }, async t => {
+  if (process.env.RENDERED_COPY_BROWSER_QA !== '1') return t.skip('RENDERED_COPY_BROWSER_QA=1 enables browser QA');
+  const state = mkdtempSync(join(tmpdir(), 'cross-artifact-links-'));
+  const session = 'cross-artifact-links-' + process.pid;
+  const chrome = process.env.AGENT_BROWSER_EXECUTABLE_PATH || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : '/usr/bin/google-chrome');
+  const run = async (...args) => {
+    try {
+      return (await exec('agent-browser', ['--session', session, '--executable-path', chrome, ...args], {
+        timeout: 30000, env: { ...process.env, AGENT_BROWSER_IDLE_TIMEOUT_MS: '120000' },
+      })).stdout;
+    } catch (err) {
+      throw new Error(`Browser command failed (${args[0]}): ${err.stderr || err.message}`);
+    }
+  };
+  const evaluate = async code => {
+    const response = JSON.parse(await run('--json', 'eval', code));
+    assert.equal(response.success, true, String(response.error ?? 'eval failed'));
+    return response.data.result;
+  };
+  const clickInFrame = async selector => {
+    const frameRect = await evaluate('(() => { const r = document.getElementById("frame").getBoundingClientRect(); return { x: r.x, y: r.y }; })()');
+    const cdp = await frameEval((await run('get', 'cdp-url')).trim());
+    try {
+      const box = await cdp.eval(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+      await cdp.click(frameRect.x + box.x, frameRect.y + box.y);
+    } finally {
+      cdp.close();
+    }
+  };
+  const frameHeading = async () => {
+    const src = await evaluate('document.getElementById("frame").src');
+    const cdp = await frameEval((await run('get', 'cdp-url')).trim());
+    try { return await cdp.eval('document.querySelector("h1")?.textContent ?? ""', f => f.url === src); }
+    finally { cdp.close(); }
+  };
+
+  let app;
+  try {
+    const { freePort } = await import('./helpers/worker.mjs');
+    const port = await freePort();
+    app = await startWorker(state, {
+      OWNER_EMAIL: 'owner@example.com',
+      APP_ORIGIN: `http://127.0.0.1:${port}`,
+      TEST_MAIL_TRANSPORT: 'loopback',
+    }, { port });
+
+    const createArt = async (title, html, { cleanLink = false } = {}) => {
+      const res = await fetch(`${app.base}/api/artifacts`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${app.owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, ttlSeconds: null, cleanLink, files: { 'index.html': Buffer.from(html).toString('base64') } }),
+      });
+      assert.equal(res.status, 201);
+      return res.json();
+    };
+
+    // Destination artifact B (supports /v/ read, /v/ signed-in, and /c/ clean).
+    const artB = await createArt('Target Artifact B', '<!doctype html><html><body><h1>DESTINATION-ARTIFACT-B</h1></body></html>', { cleanLink: true });
+    const readTokenB = artB.viewerUrl.split('#')[1];
+    const cleanTokenB = artB.cleanUrl.split('#')[1];
+
+    // Source artifact A with absolute, root-relative, target=_blank, signed-in, clean, and forged-nav test links.
+    const htmlA = `<!doctype html><html><body style="font:16px/2 sans-serif;padding:16px">
+      <h1>SOURCE-ARTIFACT-A</h1>
+      <p><a id="absLink" href="${artB.viewerUrl}">Open B absolute</a></p>
+      <p><a id="relLink" href="/v/${artB.id}#${readTokenB}">Open B root-relative</a></p>
+      <p><a id="blankLink" href="${artB.viewerUrl}" target="_blank">Open B new tab</a></p>
+      <p><a id="signedInLink" href="/v/${artB.id}">Open B signed-in</a></p>
+      <p><a id="cleanLink" href="/c/${artB.id}#${cleanTokenB}">Open B clean</a></p>
+      <p><button id="forgedBtn" type="button">Forged nav</button></p>
+      <script>
+        document.getElementById('forgedBtn').addEventListener('click', () => {
+          parent.postMessage({ __artifactNavigate: 1, render: 1, href: ${JSON.stringify(app.base + '/login')} }, '*');
+          parent.postMessage({ __artifactNavigate: 1, render: 1, href: 'https://evil.example/v/phish' }, '*');
+        });
+      </script>
+    </body></html>`;
+    const artA = await createArt('Source Artifact A', htmlA, { cleanLink: true });
+
+    // 1. Absolute link inside /v/<A>#<readA> navigates top-level viewer to /v/<B>#<readB>.
+    await run('open', artA.viewerUrl);
+    await run('wait', '#frame[src^="blob:"]');
+    assert.equal(await frameHeading(), 'SOURCE-ARTIFACT-A');
+    // Forged navigation to /login or off-origin is ignored.
+    await clickInFrame('#forgedBtn');
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(await evaluate('location.pathname'), `/v/${artA.id}`, 'forged non-artifact navigation is ignored');
+    await clickInFrame('#absLink');
+    await run('wait', '--fn', `location.pathname === ${JSON.stringify('/v/' + artB.id)}`);
+    await run('wait', '#frame[src^="blob:"]');
+    assert.equal(await evaluate('document.getElementById("title").textContent'), 'Target Artifact B');
+    assert.equal(await frameHeading(), 'DESTINATION-ARTIFACT-B');
+
+    // 2. Root-relative /v/<B>#<readB> link inside /v/<A> works too.
+    await run('open', artA.viewerUrl);
+    await run('wait', '#frame[src^="blob:"]');
+    await clickInFrame('#relLink');
+    await run('wait', '--fn', `location.pathname === ${JSON.stringify('/v/' + artB.id)}`);
+    await run('wait', '#frame[src^="blob:"]');
+    assert.equal(await frameHeading(), 'DESTINATION-ARTIFACT-B');
+
+    // 3. target="_blank" link escapes the opaque sandbox and loads Target Artifact B cleanly in a new tab.
+    await run('open', artA.viewerUrl);
+    await run('wait', '#frame[src^="blob:"]');
+    const beforeTabs = JSON.parse(await run('--json', 'tab', 'list')).data.tabs.length;
+    await clickInFrame('#blankLink');
+    let newTab;
+    for (let i = 0; i < 40 && !newTab; i++) {
+      const tabs = JSON.parse(await run('--json', 'tab', 'list')).data.tabs;
+      if (tabs.length > beforeTabs) newTab = tabs.find(tb => tb.url.includes(`/v/${artB.id}`));
+      if (!newTab) await new Promise(r => setTimeout(r, 150));
+    }
+    assert.ok(newTab, 'target="_blank" opens a new tab for the linked artifact');
+    const allTabs = JSON.parse(await run('--json', 'tab', 'list')).data.tabs;
+    for (const tb of allTabs) {
+      if (tb.tabId !== newTab.tabId) await run('tab', 'close', String(tb.index ?? tb.tabId));
+    }
+    await run('wait', '#frame[src^="blob:"]');
+    assert.equal(await evaluate('location.origin'), app.base, 'new tab escaped the opaque sandbox');
+    assert.equal(await evaluate('document.getElementById("title").textContent'), 'Target Artifact B');
+    assert.equal(await frameHeading(), 'DESTINATION-ARTIFACT-B');
+
+    // 4. Clean link /c/<A>#<cleanA> -> /c/<B>#<cleanB> navigates cleanly without chrome.
+    await run('open', artA.cleanUrl);
+    await run('wait', '#frame[style*="display: block"]');
+    assert.equal(await frameHeading(), 'SOURCE-ARTIFACT-A');
+    await clickInFrame('#cleanLink');
+    await run('wait', '--fn', `location.pathname === ${JSON.stringify('/c/' + artB.id)}`);
+    await run('wait', '#frame[style*="display: block"]');
+    assert.equal(await frameHeading(), 'DESTINATION-ARTIFACT-B');
+
+    // 5. Signed-in owner clicking a tokenless /v/<B> link inside /v/<A> opens B using their session cookie.
+    const req = await fetch(`${app.base}/api/auth/request`, { method: 'POST', headers: { Origin: app.base, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'owner@example.com' }) });
+    const login = await req.json();
+    const ver = await fetch(`${app.base}/api/auth/verify`, { method: 'POST', headers: { Origin: app.base, 'Content-Type': 'application/json' }, body: JSON.stringify({ token: new URL(login.loginUrl).hash.slice(7) }) });
+    const cookie = ver.headers.getSetCookie()[0].split(';')[0];
+    const idx = cookie.indexOf('=');
+    await run('cookies', 'set', cookie.slice(0, idx), cookie.slice(idx + 1), '--url', app.base, '--httpOnly', '--sameSite', 'Lax');
+    await run('open', `${app.base}/v/${artA.id}`);
+    await run('wait', '#frame[src^="blob:"]');
+    await clickInFrame('#signedInLink');
+    await run('wait', '--fn', `location.pathname === ${JSON.stringify('/v/' + artB.id)}`);
+    await run('wait', '#frame[src^="blob:"]');
+    assert.equal(await evaluate('document.getElementById("title").textContent'), 'Target Artifact B');
+    assert.equal(await frameHeading(), 'DESTINATION-ARTIFACT-B');
+  } finally {
+    try { await run('close'); } catch { /* preserve original failure */ }
+    app?.stop();
+    rmSync(state, { recursive: true, force: true });
+  }
+});

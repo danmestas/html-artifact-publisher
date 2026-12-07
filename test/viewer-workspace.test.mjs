@@ -94,9 +94,11 @@ test('the shipped viewer shell keeps one bar, one inspector and honest boundarie
       assert.match(html, new RegExp(`id="${id}"`), id);
     }
 
-    // The artifact page's sandbox and the viewer CSP are unchanged.
-    assert.match(html, /sandbox="allow-scripts allow-forms allow-modals allow-popups"/);
+    // The artifact page keeps an opaque sandbox without top navigation, while
+    // allowing new-tab links (such as links to other artifacts) to escape it.
+    assert.match(html, /sandbox="allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox"/);
     assert.ok(!/sandbox="[^"]*allow-same-origin/.test(html), 'the page still has an opaque origin');
+    assert.ok(!/sandbox="[^"]*allow-top-navigation/.test(html), 'the page cannot navigate top directly');
     const csp = (await send(`/v/${created.json.id}`)).headers.get('Content-Security-Policy');
     assert.match(csp, /script-src [^;]*'wasm-unsafe-eval'/);
     assert.match(csp, /connect-src 'self'/);
@@ -139,9 +141,10 @@ test('comments are a placement toggle; the bubble and panel are separate overlay
   // The toggle owns the placement state and announces it.
   assert.match(source, /\$\('commentsBtn'\)\.setAttribute\('aria-pressed', String\(placing\)\);/, 'the toggle reports its state');
   assert.match(source, /\$\('commentsBtn'\)\.setAttribute\('aria-label', placing \? 'Stop placing comments'/, 'the on state is announced');
-  // The page sandbox is untouched by the interaction change.
-  assert.match(html, /sandbox="allow-scripts allow-forms allow-modals allow-popups"/);
+  // The page sandbox keeps an opaque origin and omits top navigation.
+  assert.match(html, /sandbox="allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox"/);
   assert.ok(!/sandbox="[^"]*allow-same-origin/.test(html));
+  assert.ok(!/sandbox="[^"]*allow-top-navigation/.test(html));
 });
 
 test('bubble drafts stay bound to the page and version they belong to', () => {

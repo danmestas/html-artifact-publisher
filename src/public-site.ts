@@ -2,7 +2,7 @@ import { publicationFile, publicationManifest, publicId, publicPath } from './pu
 
 interface PublicEnv { BLOBS: R2Bucket }
 // No account bindings, credentials, history or runtime bridge exist on this origin.
-const CSP = "sandbox allow-scripts; default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
+const CSP = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
 const headers = () => new Headers({
   'Cache-Control': 'no-store', 'Content-Security-Policy': CSP,
   'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',

@@ -7,6 +7,7 @@ import { renderDiagrams } from './diagrams.js';
 import { embedFonts } from './fonts.js';
 import { setArtifactFavicon, resolveIcon } from './icons.js';
 import { COPY_MAX_BYTES, COPY_PRINT_CSS, pageRenderedCopy, prepareRenderedCopy, printRenderedCopy } from './rendered-copy.js';
+import { artifactNavigationTarget, pageArtifactLinks, rewriteArtifactLinks } from './artifact-links.js';
 
 const $ = id => document.getElementById(id);
 const NONCE = document.querySelector('meta[name="artifact-nonce"]')?.content ?? '';
@@ -29,21 +30,6 @@ function resolvePath(ref, from) {
   const url = new URL(ref, 'https://repo.invalid/' + from);
   return decodeURIComponent(url.pathname.slice(1));
 }
-
-const ANCHOR_NAV = `(function () {
-  document.addEventListener('click', function (e) {
-    var a = e.target.closest && e.target.closest('a[href]');
-    if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    var h = a.getAttribute('href') || '';
-    if (h.charAt(0) !== '#' || h === '#') return;
-    var id; try { id = decodeURIComponent(h.slice(1)); } catch (_) { id = h.slice(1); }
-    var t = document.getElementById(id);
-    if (!t) return;
-    e.preventDefault();
-    try { history.pushState(null, '', h); } catch (_) {}
-    t.scrollIntoView({ block: 'start' });
-  }, true);
-})();`;
 
 let frameUrl = '';
 let frameReady = false;
@@ -87,6 +73,14 @@ addEventListener('message', event => {
     req.resolve(d.html);
   } else if (d.__artifactCopyShortcut === 1 && d.render === 1 && d.action === 'print' && navigator.userActivation.isActive) {
     printDocument();
+  } else if (d.__artifactNavigate === 1 && d.render === 1 && navigator.userActivation.isActive) {
+    const target = artifactNavigationTarget(d.href, location.origin);
+    if (!target) return;
+    if (window.self !== window.top && new URL(target).pathname.startsWith('/v/')) {
+      window.open(target, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    location.assign(target);
   }
 });
 
@@ -170,6 +164,7 @@ async function render(info, bundle) {
   }
   for (const el of doc.querySelectorAll('style')) el.textContent = urls(el.textContent, entry);
   for (const el of doc.querySelectorAll('[style]')) el.setAttribute('style', urls(el.getAttribute('style'), entry));
+  rewriteArtifactLinks(doc, location.origin);
   await renderDiagrams(doc, NONCE);
   await embedFonts(doc, NONCE);
 
@@ -181,7 +176,7 @@ async function render(info, bundle) {
   doc.head.append(printStyle);
   const helper = doc.createElement('script');
   helper.setAttribute('nonce', NONCE);
-  helper.textContent = `(${pageRenderedCopy})(1, false);\n${ANCHOR_NAV}`;
+  helper.textContent = `(${pageRenderedCopy})(1, false);\n(${pageArtifactLinks})(${JSON.stringify(location.origin)}, 1);`;
   doc.head.prepend(helper);
 
   if (frameUrl) URL.revokeObjectURL(frameUrl);

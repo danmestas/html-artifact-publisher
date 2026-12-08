@@ -105,6 +105,7 @@ let accountInfoId = '';
 let sessionEditToken = ''; // edit token freshly generated in this tab; never persisted
 let shown = null;    // { checkin, files, blobs } being shown
 let currentPage = ''; // active HTML file within a multi-file check-in
+let nextScrollHash = ''; // consumed synchronously at the start of render()
 let frameUrl = '';   // blob: URL of the rendered page, revoked on the next render
 let renders = 0;     // a newer render() supersedes one still awaiting diagrams or fonts
 let frameReady = false; // the page has loaded and can take pins
@@ -286,6 +287,7 @@ function clearCookieContent() {
   if (frameUrl) { URL.revokeObjectURL(frameUrl); frameUrl = ''; }
   shown = null;
   currentPage = '';
+  nextScrollHash = '';
   threads = [];
   views.clear();
   $('threadList').replaceChildren();
@@ -541,8 +543,10 @@ function pageUrl(page) {
 // load this page's blob: URLs. So the other files of the check-in are inlined:
 // scripts and stylesheets become inline tags, everything else a data: URL.
 // Pikchr diagrams are rendered to SVG, and the fonts the page names embedded.
-async function render(scrollHash = '') {
+async function render() {
   const run = ++renders;
+  const scrollHash = nextScrollHash;
+  nextScrollHash = '';
   cancelRenderedCopies();
   const names = Object.keys(shown.files);
   const entry = selectArtifactPage(shown.files, pageParam());
@@ -3822,7 +3826,8 @@ addEventListener('message', event => {
       return;
     }
     history.pushState({ page: next, hash }, '', pageUrl(next));
-    render(hash).catch(e => fail(e.message, e.status ?? 0));
+    nextScrollHash = hash;
+    render().catch(e => fail(e.message, e.status ?? 0));
   }
 });
 function confirmRenderedCopy(action) {
@@ -4182,7 +4187,8 @@ addEventListener('popstate', event => {
   const next = selectArtifactPage(shown.files, pageParam());
   if (!next || next === currentPage) return;
   const hash = typeof event.state?.hash === 'string' && event.state.hash.length <= 2048 ? event.state.hash : '';
-  render(hash).catch(e => fail(e.message, e.status ?? 0));
+  nextScrollHash = hash;
+  render().catch(e => fail(e.message, e.status ?? 0));
 });
 
 addEventListener('hashchange', () => {

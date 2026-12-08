@@ -101,6 +101,7 @@ let link = null;     // { token, at } from the fragment
 let info = null;     // { title, role, tip, timeline } as last loaded
 let accountInfo = null; // cookie-only GET /api/artifacts/:id when link.token is set and signed-in account has permissions
 let accountInfoEpoch = -1;
+let accountInfoChecked = false;
 let accountInfoId = '';
 let sessionEditToken = ''; // edit token freshly generated in this tab; never persisted
 let shown = null;    // { checkin, files, blobs } being shown
@@ -309,6 +310,7 @@ function forgetAccount(previous = null) {
   libraryCache = { at: 0, items: null, error: '', accountId: null };
   accountInfo = null;
   accountInfoEpoch = -1;
+  accountInfoChecked = false;
   accountInfoId = '';
   sessionEditToken = '';
   people = { grants: [], users: [], ownerId: '' };
@@ -689,13 +691,20 @@ async function loadAccountInfo() {
   const epoch = identityEpoch, owner = accountId, id = art.id;
   accountInfoEpoch = epoch;
   accountInfoId = id;
+  accountInfoChecked = false;
   try {
     const res = await fetch(`/api/artifacts/${encodeURIComponent(id)}`, { credentials: 'same-origin', cache: 'no-store' });
     if (!stillCurrent(epoch, owner) || art?.id !== id) return;
-    if (!res.ok) { accountInfo = null; return; }
+    if (!res.ok) {
+      accountInfo = null;
+      if (res.status === 401 || res.status === 403 || res.status === 404) accountInfoChecked = true;
+      if (info && shown) renderShare();
+      return;
+    }
     const data = await res.json().catch(() => null);
     if (!stillCurrent(epoch, owner) || art?.id !== id) return;
     accountInfo = (data?.canManage || data?.role === 'write') ? data : null;
+    if (data) accountInfoChecked = true;
     if (accountInfo && info && shown) {
       renderChrome();
       if (!$('shareMenu').hidden) {
@@ -703,6 +712,8 @@ async function loadAccountInfo() {
         loadPeople();
         guestUI.loadGuests();
       }
+    } else if (info && shown) {
+      renderShare();
     }
   } catch {
     // Offline or unavailable: keep the capability view intact.
@@ -766,13 +777,39 @@ function renderChrome() {
  * content role a reader sees comes from the link they hold; management comes
  * from the account cookie. Saying so avoids implying one upgraded the other.
  */
+function accountEditLabel(source) {
+  if (source === 'owner') return 'the artifact owner';
+  if (source === 'instance-owner') return 'the instance owner';
+  if (source === 'grant') return 'a named editor';
+  return 'your account';
+}
+
+function editAccessReason() {
+  const viaLink = Boolean(link?.token);
+  const accountCanEdit = Boolean(accountInfo?.role === 'write' || accountInfo?.canManage);
+  if (!viaLink) {
+    if (info?.role === 'write') return `You can edit as ${accountEditLabel(info.accessSource)}.`;
+    return '';
+  }
+  if (info?.role === 'write') {
+    if (accountCanEdit) return `You can edit via this edit link and as ${accountEditLabel(accountInfo.accessSource)}.`;
+    if (accountId && accountInfoChecked && accountInfoId === art?.id) return 'You can edit via this edit link only (your signed-in account does not have write access).';
+    return 'You can edit via this edit link.';
+  }
+  if (accountCanEdit) {
+    return `Opened via a capability link. Your signed-in account can edit as ${accountEditLabel(accountInfo.accessSource)}.`;
+  }
+  return '';
+}
+
 function renderAuthority() {
   const note = $('authorityNote');
   const accountManage = shareAuthority().canManage;
   const viaLink = !!link.token;
   let text = '';
   if (accountManage && viaLink) text = 'Signed in with management access. This link also grants its own access on its own.';
-  else if (accountManage) text = 'Signed in with management access.';
+  else if (accountManage) text = info?.accessSource === 'instance-owner' ? 'Signed in as the instance owner.' : 'Signed in as the artifact owner.';
+  else if (!viaLink && info?.role === 'write') text = 'Signed in as a named editor.';
   else if (viaLink && info.role === 'write') text = 'Opened with an edit link. Renaming and expiration belong to the artifact owner in the library.';
   else if (viaLink) text = 'Opened with a capability link. People and snapshots are managed by the owner in the library.';
   note.textContent = text;
@@ -3389,6 +3426,12 @@ $('publishPublic').addEventListener('click', async () => {
 
 function renderShare() {
   const auth = shareAuthority();
+  const accessNote = $('shareAccessNote');
+  if (accessNote) {
+    const reason = editAccessReason();
+    accessNote.textContent = reason;
+    accessNote.hidden = !reason;
+  }
   guestUI.render();
   $('publishPublic').disabled = publicationBusy;
   $('publishPublic').textContent = publicationBusy ? 'Working…' : `Publish version ${shortId(shown.checkin)}`;

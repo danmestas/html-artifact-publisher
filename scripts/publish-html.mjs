@@ -376,12 +376,17 @@ async function update() {
   let current;
   try { current = await link.art.info(); }
   catch (error) {
-    if (!link.token && (error.status === 403 || error.status === 404)) die('this account cannot edit this artifact; use its edit link');
+    if (!link.token && error.code === 'read_only_credential') die('this personal credential is read-only; create a full-access credential to update artifacts');
+    if (!link.token && error.status === 404) die('artifact not found or this account has no access to it; use its edit link');
+    if (!link.token && error.status === 403) die('this account cannot edit this artifact; use its edit link');
     throw error;
   }
-  const { tip, role, readToken, commentToken, cleanToken } = current;
+  const { tip, role, readToken, commentToken, cleanToken, credentialAccess } = current;
   if (role !== 'write') die(link.token ? `this is a ${role} link; updating needs the edit link`
-    : 'this account cannot edit this artifact; use its edit link');
+    : 'this account can read this artifact, not edit it; ask the owner for a write grant or use its edit link');
+  if (!link.token && credentialAccess === 'read') {
+    die('this personal credential is read-only; create a full-access credential to update artifacts');
+  }
   let result;
   try {
     result = await link.art.publish(tip, files, flagValue('--message') ?? `Update ${basename(filePath)}`, {
@@ -389,7 +394,10 @@ async function update() {
     });
   } catch (e) {
     if (e instanceof ConflictError) die(`${e.message}. Nothing was saved.`, 3);
-    if (!link.token && (e.status === 403 || e.status === 404)) die('this account cannot edit this artifact; use its edit link');
+    if (!link.token && e.code === 'read_only_credential') die('this personal credential is read-only; create a full-access credential to update artifacts');
+    if (!link.token && e.code === 'owner_required') die(e.message);
+    if (!link.token && e.status === 404) die('artifact not found or this account no longer has access to it; use its edit link');
+    if (!link.token && e.status === 403) die('this account cannot edit this artifact; use its edit link');
     die(e.message);
   }
   // The read link: it opens the newest version, which is the one just saved.

@@ -73,7 +73,11 @@ export async function withBlobs(files, uploadBase, auth, onUpload) {
     if (known.status !== 200) {
       onUpload?.(path);
       const res = await fetch(url, { method: 'PUT', headers: { ...headers, 'Content-Type': pointer.blob.type }, body: bytes, redirect: 'error' });
-      if (!res.ok) throw new ApiError(res.status, { error: `could not upload ${path}: ${(await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`}` });
+      if (!res.ok) {
+        const raw = await res.json().catch(() => null);
+        const err = raw && typeof raw === 'object' ? raw : {};
+        throw new ApiError(res.status, { ...err, error: `could not upload ${path}: ${err.error ?? `HTTP ${res.status}`}` }, res.headers);
+      }
     }
     out[path] = pointer.bytes;
   }

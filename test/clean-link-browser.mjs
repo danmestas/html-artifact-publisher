@@ -472,3 +472,160 @@ test('links from one artifact to another work in same tab, new unsandboxed tab, 
     rmSync(state, { recursive: true, force: true });
   }
 });
+
+test('multi-file artifacts follow relative HTML links with shared CSS, back/forward, fragments, and ?page= deep links', { timeout: 120000 }, async t => {
+  if (process.env.RENDERED_COPY_BROWSER_QA !== '1') return t.skip('RENDERED_COPY_BROWSER_QA=1 enables browser QA');
+  const state = mkdtempSync(join(tmpdir(), 'multifile-links-browser-'));
+  const session = 'multifile-links-' + process.pid;
+  const chrome = process.env.AGENT_BROWSER_EXECUTABLE_PATH || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : '/usr/bin/google-chrome');
+  const run = async (...args) => {
+    try {
+      return (await exec('agent-browser', ['--session', session, '--executable-path', chrome, ...args], {
+        timeout: 30000, env: { ...process.env, AGENT_BROWSER_IDLE_TIMEOUT_MS: '120000' },
+      })).stdout;
+    } catch (err) {
+      throw new Error(`Browser command failed (${args[0]}): ${err.stderr || err.message}`);
+    }
+  };
+  const evaluate = async code => {
+    const response = JSON.parse(await run('--json', 'eval', code));
+    assert.equal(response.success, true, String(response.error ?? 'eval failed'));
+    return response.data.result;
+  };
+  const evalInFrame = async expr => {
+    const src = await evaluate('document.getElementById("frame").src');
+    const cdp = await frameEval((await run('get', 'cdp-url')).trim());
+    try { return await cdp.eval(expr, f => f.url === src); }
+    finally { cdp.close(); }
+  };
+  const clickInFrame = async selector => {
+    const src = await evaluate('document.getElementById("frame").src');
+    const frameBox = await evaluate('(() => { const r = document.getElementById("frame").getBoundingClientRect(); return { x: r.left, y: r.top }; })()');
+    const cdp = await frameEval((await run('get', 'cdp-url')).trim());
+    try {
+      const box = await cdp.eval(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`, f => f.url === src);
+      const x = Math.round(frameBox.x + box.x), y = Math.round(frameBox.y + box.y);
+      await run('mouse', 'move', String(x), String(y));
+      await run('mouse', 'down', 'left');
+      await run('mouse', 'up', 'left');
+    } finally {
+      cdp.close();
+    }
+  };
+  const waitFrameHeading = async expected => {
+    for (let i = 0; i < 40; i++) {
+      try {
+        const h = await evalInFrame('document.querySelector("h1")?.textContent ?? ""');
+        if (h === expected) return;
+      } catch { /* frame reloading */ }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.equal(await evalInFrame('document.querySelector("h1")?.textContent ?? ""'), expected);
+  };
+
+  let app;
+  try {
+    app = await startWorker(state);
+    const b64 = s => Buffer.from(s).toString('base64');
+    const files = {
+      'kit/a.css': b64('body { color: rgb(18, 52, 86); font: 16px/2 sans-serif; padding: 16px; }'),
+      'index.html': b64(`<!doctype html><html><head><title>Book Home</title><link rel="stylesheet" href="kit/a.css"></head><body>
+        <h1>INDEX-PAGE</h1>
+        <p><a id="toB" href="features/b.html">Feature B</a></p>
+        <p><a id="toBHash" href="features/b.html#section-two">Feature B section two</a></p>
+        <p><a id="toMissing" href="features/missing.html">Missing page</a></p>
+      </body></html>`),
+      'features/b.html': b64(`<!doctype html><html><head><title>Feature B</title><link rel="stylesheet" href="../kit/a.css"></head><body>
+        <h1>FEATURE-B-PAGE</h1>
+        <p><a id="toC" href="c.html">Sibling C</a></p>
+        <p><a id="toHome" href="../index.html">Back home</a></p>
+        <div style="height:2200px"></div>
+        <h2 id="section-two">Section Two</h2>
+        <div style="height:1200px"></div>
+      </body></html>`),
+      'features/c.html': b64(`<!doctype html><html><head><title>Feature C</title><link rel="stylesheet" href="../kit/a.css"></head><body>
+        <h1>FEATURE-C-PAGE</h1>
+        <p><a id="toHome" href="../index.html">Back home</a></p>
+      </body></html>`),
+    };
+    const res = await fetch(`${app.base}/api/artifacts`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${app.owner}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Multi-page Book', ttlSeconds: null, cleanLink: true, files }),
+    });
+    assert.equal(res.status, 201);
+    const created = await res.json();
+    const readToken = created.viewerUrl.split('#')[1];
+    const cleanToken = created.cleanUrl.split('#')[1];
+
+    // 1. Open viewer root -> index.html renders with kit/a.css.
+    await run('open', created.viewerUrl);
+    await run('wait', '#frame[src^="blob:"]');
+    await waitFrameHeading('INDEX-PAGE');
+    assert.equal(await evalInFrame('getComputedStyle(document.body).color'), 'rgb(18, 52, 86)');
+
+    // 2. Missing relative HTML link stays put (never goes blank).
+    await clickInFrame('#toMissing');
+    await new Promise(r => setTimeout(r, 250));
+    assert.equal(await evalInFrame('document.querySelector("h1")?.textContent ?? ""'), 'INDEX-PAGE');
+    assert.equal(await evaluate('location.search'), '');
+
+    // 3. Follow features/b.html -> renders with ../kit/a.css and pushes ?page= while keeping #token.
+    await clickInFrame('#toB');
+    await waitFrameHeading('FEATURE-B-PAGE');
+    assert.equal(await evalInFrame('getComputedStyle(document.body).color'), 'rgb(18, 52, 86)');
+    assert.equal(await evaluate('new URLSearchParams(location.search).get("page")'), 'features/b.html');
+    assert.equal(await evaluate('location.hash'), `#${readToken}`);
+
+    // 4. Follow sibling c.html from features/b.html -> resolves to features/c.html.
+    await clickInFrame('#toC');
+    await waitFrameHeading('FEATURE-C-PAGE');
+    assert.equal(await evalInFrame('getComputedStyle(document.body).color'), 'rgb(18, 52, 86)');
+    assert.equal(await evaluate('new URLSearchParams(location.search).get("page")'), 'features/c.html');
+
+    // 5. Browser Back -> returns to features/b.html, then Back -> returns to index.html.
+    await evaluate('history.back()');
+    await waitFrameHeading('FEATURE-B-PAGE');
+    assert.equal(await evaluate('new URLSearchParams(location.search).get("page")'), 'features/b.html');
+    await evaluate('history.back()');
+    await waitFrameHeading('INDEX-PAGE');
+    assert.equal(await evaluate('location.search'), '');
+
+    // 6. Follow features/b.html#section-two -> renders features/b.html and scrolls #section-two into view.
+    await clickInFrame('#toBHash');
+    await waitFrameHeading('FEATURE-B-PAGE');
+    for (let i = 0; i < 20; i++) {
+      const top = await evalInFrame('document.getElementById("section-two").getBoundingClientRect().top');
+      if (top >= 0 && top < 300) break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    const sectionTop = await evalInFrame('document.getElementById("section-two").getBoundingClientRect().top');
+    assert.ok(sectionTop >= -5 && sectionTop < 300, `expected #section-two scrolled into view, got top=${sectionTop}`);
+    assert.equal(await evaluate('location.hash'), `#${readToken}`, 'capability token stays in URL hash');
+
+    // 7. Direct ?page= deep link opens features/b.html directly; invalid ?page= falls back to index.html.
+    await run('open', `${app.base}/v/${created.id}?page=features/b.html#${readToken}`);
+    await run('wait', '#frame[src^="blob:"]');
+    await waitFrameHeading('FEATURE-B-PAGE');
+    assert.equal(await evalInFrame('getComputedStyle(document.body).color'), 'rgb(18, 52, 86)');
+
+    await run('open', `${app.base}/v/${created.id}?page=does-not-exist.html#${readToken}`);
+    await run('wait', '#frame[src^="blob:"]');
+    await waitFrameHeading('INDEX-PAGE');
+
+    // 8. Clean link /c/<id>#<cleanToken> also follows relative HTML links and supports ?page=.
+    await run('open', `${app.base}/c/${created.id}#${cleanToken}`);
+    await run('wait', '#frame[style*="display: block"]');
+    await waitFrameHeading('INDEX-PAGE');
+    await clickInFrame('#toB');
+    await waitFrameHeading('FEATURE-B-PAGE');
+    assert.equal(await evalInFrame('getComputedStyle(document.body).color'), 'rgb(18, 52, 86)');
+    assert.equal(await evaluate('new URLSearchParams(location.search).get("page")'), 'features/b.html');
+    await clickInFrame('#toHome');
+    await waitFrameHeading('INDEX-PAGE');
+  } finally {
+    try { await run('close'); } catch { /* preserve original failure */ }
+    app?.stop();
+    rmSync(state, { recursive: true, force: true });
+  }
+});

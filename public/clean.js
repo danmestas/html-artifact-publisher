@@ -7,7 +7,7 @@ import { renderDiagrams } from './diagrams.js';
 import { embedFonts } from './fonts.js';
 import { setArtifactFavicon, resolveIcon } from './icons.js';
 import { COPY_MAX_BYTES, COPY_PRINT_CSS, pageRenderedCopy, prepareRenderedCopy, printRenderedCopy } from './rendered-copy.js';
-import { artifactNavigationTarget, pageArtifactLinks, rewriteArtifactLinks } from './artifact-links.js';
+import { artifactNavigationTarget, defaultArtifactPage, pageArtifactLinks, rewriteArtifactLinks, selectArtifactPage } from './artifact-links.js';
 
 const $ = id => document.getElementById(id);
 const NONCE = document.querySelector('meta[name="artifact-nonce"]')?.content ?? '';
@@ -27,16 +27,43 @@ const mimeOf = name => MIME[name.split('.').pop().toLowerCase()] ?? 'application
 
 function resolvePath(ref, from) {
   if (!ref || /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(ref)) return null;
-  const url = new URL(ref, 'https://repo.invalid/' + from);
-  return decodeURIComponent(url.pathname.slice(1));
+  try {
+    const base = 'https://repo.invalid/' + from.split('/').map(encodeURIComponent).join('/');
+    const url = new URL(ref, base);
+    if (url.origin !== 'https://repo.invalid') return null;
+    return decodeURIComponent(url.pathname.slice(1));
+  } catch { return null; }
 }
 
 let frameUrl = '';
 let frameReady = false;
+let renders = 0;
+let currentInfo = null;
 let shown = null;
+let currentPage = '';
 let currentToken = '';
 let printBusy = false;
 const pendingPrint = new Map();
+
+function cancelPendingPrints() {
+  for (const [id, req] of pendingPrint) {
+    clearTimeout(req.timer);
+    pendingPrint.delete(id);
+    req.reject(new Error('Page changed'));
+  }
+}
+
+function pageParam() {
+  return new URLSearchParams(location.search).get('page') ?? '';
+}
+
+function pageUrl(page) {
+  const url = new URL(location.href);
+  const def = shown ? defaultArtifactPage(shown.files) : '';
+  if (page && page !== def) url.searchParams.set('page', page);
+  else url.searchParams.delete('page');
+  return url.pathname + url.search + url.hash;
+}
 
 function fail(message = 'This page is unavailable.') {
   $('ring').hidden = true;
@@ -53,14 +80,14 @@ function captureForPrint() {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { pendingPrint.delete(request); reject(new Error('Print capture timed out')); }, 15000);
     pendingPrint.set(request, { resolve, reject, timer });
-    frame.contentWindow.postMessage({ __artifactRenderedCopy: 1, render: 1, request }, '*');
+    frame.contentWindow.postMessage({ __artifactRenderedCopy: 1, render: renders, request }, '*');
   });
 }
 
 addEventListener('message', event => {
   const d = event.data;
   if (event.source !== $('frame')?.contentWindow || !d) return;
-  if (d.__artifactRenderedCopy === 1 && d.render === 1) {
+  if (d.__artifactRenderedCopy === 1 && d.render === renders) {
     const req = pendingPrint.get(d.request);
     if (!req) return;
     pendingPrint.delete(d.request);
@@ -71,9 +98,9 @@ addEventListener('message', event => {
       return;
     }
     req.resolve(d.html);
-  } else if (d.__artifactCopyShortcut === 1 && d.render === 1 && d.action === 'print' && navigator.userActivation.isActive) {
+  } else if (d.__artifactCopyShortcut === 1 && d.render === renders && d.action === 'print' && navigator.userActivation.isActive) {
     printDocument();
-  } else if (d.__artifactNavigate === 1 && d.render === 1 && navigator.userActivation.isActive) {
+  } else if (d.__artifactNavigate === 1 && d.render === renders && navigator.userActivation.isActive) {
     const target = artifactNavigationTarget(d.href, location.origin);
     if (!target) return;
     if (window.self !== window.top && new URL(target).pathname.startsWith('/v/')) {
@@ -81,6 +108,16 @@ addEventListener('message', event => {
       return;
     }
     location.assign(target);
+  } else if (d.__artifactPageNavigate === 1 && d.render === renders && navigator.userActivation.isActive && shown && currentInfo) {
+    const next = typeof d.path === 'string' && /\.html?$/i.test(d.path) && Object.hasOwn(shown.files, d.path) ? d.path : null;
+    if (!next) return;
+    const hash = typeof d.hash === 'string' && d.hash.length <= 2048 ? d.hash : '';
+    if (next === currentPage) {
+      $('frame').contentWindow?.postMessage({ __artifactScrollHash: 1, render: renders, hash }, '*');
+      return;
+    }
+    history.pushState({ page: next, hash }, '', pageUrl(next));
+    render(currentInfo, shown, hash).catch(() => fail());
   }
 });
 
@@ -114,10 +151,13 @@ async function fetchTextBlobs(art, bundle) {
   }));
 }
 
-async function render(info, bundle) {
+async function render(info, bundle, scrollHash = '') {
+  const run = ++renders;
+  cancelPendingPrints();
   const names = Object.keys(bundle.files);
-  const entry = names.includes('index.html') ? 'index.html' : names.find(n => /\.html?$/i.test(n));
+  const entry = selectArtifactPage(bundle.files, pageParam());
   if (!entry) throw new Error('This page is unavailable.');
+  currentPage = entry;
 
   const bytes = name => bundle.files[name];
   const text = name => dec.decode(bytes(name));
@@ -167,6 +207,7 @@ async function render(info, bundle) {
   rewriteArtifactLinks(doc, location.origin);
   await renderDiagrams(doc, NONCE);
   await embedFonts(doc, NONCE);
+  if (run !== renders) return;
 
   for (const el of doc.querySelectorAll('script[src], link[rel~="stylesheet"]')) el.removeAttribute('nonce');
   for (const el of doc.querySelectorAll('script:not([src]), style')) el.setAttribute('nonce', NONCE);
@@ -176,17 +217,27 @@ async function render(info, bundle) {
   doc.head.append(printStyle);
   const helper = doc.createElement('script');
   helper.setAttribute('nonce', NONCE);
-  helper.textContent = `(${pageRenderedCopy})(1, false);\n(${pageArtifactLinks})(${JSON.stringify(location.origin)}, 1);`;
+  helper.textContent = `(${pageRenderedCopy})(${run}, false);\n(${pageArtifactLinks})(${JSON.stringify(location.origin)}, ${run}, ${JSON.stringify(entry)});`;
   doc.head.prepend(helper);
 
   if (frameUrl) URL.revokeObjectURL(frameUrl);
   frameUrl = URL.createObjectURL(new Blob(['<!DOCTYPE html>\n' + doc.documentElement.outerHTML], { type: 'text/html' }));
-  const frame = $('frame');
+  const oldFrame = $('frame');
+  let frame = oldFrame;
+  if (oldFrame.getAttribute('src')) {
+    frame = oldFrame.cloneNode(false);
+    frame.removeAttribute('src');
+    oldFrame.replaceWith(frame);
+  }
   frameReady = false;
   frame.onload = () => {
+    if (run !== renders) return;
     $('shell').hidden = true;
     frame.style.display = 'block';
     frameReady = true;
+    if (scrollHash) {
+      frame.contentWindow?.postMessage({ __artifactScrollHash: 1, render: run, hash: scrollHash }, '*');
+    }
   };
   frame.src = frameUrl;
   document.title = doc.title || info.title || 'Artifact';
@@ -206,12 +257,21 @@ async function main() {
     setArtifactFavicon(resolveIcon(info.icon, info.title));
     const bundle = await art.bundle();
     await fetchTextBlobs(art, bundle);
+    currentInfo = info;
     shown = bundle;
     await render(info, bundle);
   } catch {
     fail();
   }
 }
+
+addEventListener('popstate', event => {
+  if (!shown || !currentInfo) return;
+  const next = selectArtifactPage(shown.files, pageParam());
+  if (!next || next === currentPage) return;
+  const hash = typeof event.state?.hash === 'string' && event.state.hash.length <= 2048 ? event.state.hash : '';
+  render(currentInfo, shown, hash).catch(() => fail());
+});
 
 addEventListener('hashchange', () => location.reload());
 main();

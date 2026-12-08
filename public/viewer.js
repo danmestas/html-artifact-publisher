@@ -17,7 +17,7 @@ import { pagePins } from './page-pins.js';
 import { pageAppearance } from './page-appearance.js';
 import { backdropColor, pageBackdrop, chooseCanvas } from './backdrop.js';
 import { COPY_MAX_BYTES, COPY_PRINT_CSS, pageRenderedCopy, prepareRenderedCopy, printRenderedCopy } from './rendered-copy.js';
-import { artifactNavigationTarget, pageArtifactLinks, rewriteArtifactLinks } from './artifact-links.js';
+import { artifactNavigationTarget, defaultArtifactPage, pageArtifactLinks, rewriteArtifactLinks, selectArtifactPage } from './artifact-links.js';
 import { safeReturnTo, signinUrl, threadRef } from './auth-return.js';
 import { createDraftStore } from './comment-drafts.js';
 
@@ -104,6 +104,7 @@ let accountInfoEpoch = -1;
 let accountInfoId = '';
 let sessionEditToken = ''; // edit token freshly generated in this tab; never persisted
 let shown = null;    // { checkin, files, blobs } being shown
+let currentPage = ''; // active HTML file within a multi-file check-in
 let frameUrl = '';   // blob: URL of the rendered page, revoked on the next render
 let renders = 0;     // a newer render() supersedes one still awaiting diagrams or fonts
 let frameReady = false; // the page has loaded and can take pins
@@ -284,6 +285,7 @@ function clearCookieContent() {
   $('frame').style.display = 'none';
   if (frameUrl) { URL.revokeObjectURL(frameUrl); frameUrl = ''; }
   shown = null;
+  currentPage = '';
   threads = [];
   views.clear();
   $('threadList').replaceChildren();
@@ -479,8 +481,12 @@ const mimeOf = name => MIME[name.split('.').pop().toLowerCase()] ?? 'application
 /** Path of `ref` relative to the file at `from`, or null if it leaves the repo. */
 function resolvePath(ref, from) {
   if (!ref || /^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(ref)) return null;
-  const url = new URL(ref, 'https://repo.invalid/' + from);
-  return decodeURIComponent(url.pathname.slice(1));
+  try {
+    const base = 'https://repo.invalid/' + from.split('/').map(encodeURIComponent).join('/');
+    const url = new URL(ref, base);
+    if (url.origin !== 'https://repo.invalid') return null;
+    return decodeURIComponent(url.pathname.slice(1));
+  } catch { return null; }
 }
 
 // Injected first into every page: the window.artifact bridge, in-page
@@ -519,16 +525,29 @@ const RUNTIME = `(function(){
 (${pagePins})(${findQuotes}, ${anchorFor}, ${encodePointAnchor}, ${decodePointAnchor}, ${pageContext});
 (${pageBackdrop})(${chooseCanvas}, ${backdropColor});`;
 
+function pageParam() {
+  return new URLSearchParams(location.search).get('page') ?? '';
+}
+
+function pageUrl(page) {
+  const url = new URL(location.href);
+  const def = shown ? defaultArtifactPage(shown.files) : '';
+  if (page && page !== def) url.searchParams.set('page', page);
+  else url.searchParams.delete('page');
+  return url.pathname + url.search + url.hash;
+}
+
 // The page renders in a sandboxed iframe with an opaque origin, which cannot
 // load this page's blob: URLs. So the other files of the check-in are inlined:
 // scripts and stylesheets become inline tags, everything else a data: URL.
 // Pikchr diagrams are rendered to SVG, and the fonts the page names embedded.
-async function render() {
+async function render(scrollHash = '') {
   const run = ++renders;
   cancelRenderedCopies();
   const names = Object.keys(shown.files);
-  const entry = names.includes('index.html') ? 'index.html' : names.find(n => /\.html?$/i.test(n));
+  const entry = selectArtifactPage(shown.files, pageParam());
   if (!entry) throw new Error('this version has no .html file to show');
+  currentPage = entry;
 
   const bytes = name => shown.files[name];
   const text = name => dec.decode(bytes(name));
@@ -595,11 +614,15 @@ async function render() {
   // original root theme so System can restore it without changing saved files.
   const theme = document.documentElement.dataset.theme;
   const preference = theme === 'light' || theme === 'dark' ? theme : 'system';
-  runtime.textContent = `(${pageAppearance})(${JSON.stringify(preference)});\n(${pageRenderedCopy})(${run});\n(${pageArtifactLinks})(${JSON.stringify(location.origin)}, ${run});\n${RUNTIME}`;
+  runtime.textContent = `(${pageAppearance})(${JSON.stringify(preference)});\n(${pageRenderedCopy})(${run});\n(${pageArtifactLinks})(${JSON.stringify(location.origin)}, ${run}, ${JSON.stringify(entry)});\n${RUNTIME}`;
   doc.head.prepend(runtime);
   if (frameUrl) URL.revokeObjectURL(frameUrl);
   frameUrl = URL.createObjectURL(new Blob(['<!DOCTYPE html>\n' + doc.documentElement.outerHTML], { type: 'text/html' }));
-  const frame = $('frame');
+  // Replacing the iframe avoids pushing a subframe history entry onto the
+  // browser's Back/Forward stack (mutating .src on an existing iframe would
+  // make history.back() navigate the iframe to a revoked blob: URL).
+  const oldFrame = $('frame');
+  const frame = oldFrame.getAttribute('src') ? replaceFrame(oldFrame) : oldFrame;
   closeInspector();
   setPlacement(false);
   closeBubbleForPage();
@@ -607,11 +630,15 @@ async function render() {
   pageCanvas = null; // the new page reports its own canvas once it loads
   paintBackdrop();
   frame.onload = () => {
+    if (run !== renders) return;
     $('shell').style.display = 'none';
     frame.style.display = 'block';
     frameReady = true;
     sendAppearance();
     sendPins();
+    if (scrollHash) {
+      frame.contentWindow?.postMessage({ __artifactScrollHash: 1, render: run, hash: scrollHash }, '*');
+    }
   };
   frame.src = frameUrl;
   document.title = doc.title || info.title || 'Artifact';
@@ -2136,7 +2163,16 @@ function placeOverlays() {
   placeInspector();
   if (bubbleVisible()) placeBubble();
 }
-new ResizeObserver(placeOverlays).observe($('frame'));
+const frameResizeObserver = new ResizeObserver(placeOverlays);
+frameResizeObserver.observe($('frame'));
+function replaceFrame(old) {
+  const next = old.cloneNode(false);
+  next.removeAttribute('src');
+  old.replaceWith(next);
+  frameResizeObserver.unobserve(old);
+  frameResizeObserver.observe(next);
+  return next;
+}
 visualViewport?.addEventListener('resize', placeOverlays);
 visualViewport?.addEventListener('scroll', placeOverlays);
 
@@ -3776,6 +3812,17 @@ addEventListener('message', event => {
     if (!target) return;
     if (hasUnsavedWork() && !confirm('Leave this artifact? Unsaved comment drafts and open forms will be lost.')) return;
     location.assign(target);
+  } else if (d?.__artifactPageNavigate === 1 && event.source === $('frame').contentWindow && d.render === renders
+    && navigator.userActivation.isActive && !placing && shown) {
+    const next = typeof d.path === 'string' && /\.html?$/i.test(d.path) && Object.hasOwn(shown.files, d.path) ? d.path : null;
+    if (!next) return;
+    const hash = typeof d.hash === 'string' && d.hash.length <= 2048 ? d.hash : '';
+    if (next === currentPage) {
+      $('frame').contentWindow?.postMessage({ __artifactScrollHash: 1, render: renders, hash }, '*');
+      return;
+    }
+    history.pushState({ page: next, hash }, '', pageUrl(next));
+    render(hash).catch(e => fail(e.message, e.status ?? 0));
   }
 });
 function confirmRenderedCopy(action) {
@@ -4124,6 +4171,19 @@ async function openLinkedThread() {
   reveal();
   setTimeout(reveal, 400);
 }
+
+addEventListener('popstate', event => {
+  if (!shown) return;
+  // If the fragment also changed (version/token jump), let hashchange reload.
+  try {
+    const nextLink = viewerFragment(location.hash);
+    if (link && (nextLink.token !== link.token || nextLink.at !== link.at)) return;
+  } catch { return; }
+  const next = selectArtifactPage(shown.files, pageParam());
+  if (!next || next === currentPage) return;
+  const hash = typeof event.state?.hash === 'string' && event.state.hash.length <= 2048 ? event.state.hash : '';
+  render(hash).catch(e => fail(e.message, e.status ?? 0));
+});
 
 addEventListener('hashchange', () => {
   try {

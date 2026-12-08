@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { artifactNavigationTarget, isArtifactPath, rewriteArtifactLinks } from '../public/artifact-links.js';
+import { artifactNavigationTarget, defaultArtifactPage, isArtifactPath, resolveRepoHtmlLink, rewriteArtifactLinks, selectArtifactPage } from '../public/artifact-links.js';
 
 const ORIGIN = 'https://artifacts.craftdesign.group';
 
@@ -76,4 +76,40 @@ test('rewriteArtifactLinks normalizes root-relative artifact hrefs and opens off
   assert.deepEqual(links[7].attrs(), { href: '#section-2' });
   assert.deepEqual(links[8].attrs(), { href: 'page2.html' });
   assert.deepEqual(links[9].attrs(), { href: 'mailto:dan@example.com' });
+});
+
+test('resolveRepoHtmlLink resolves relative HTML links against the current page and rejects non-HTML or external hrefs', () => {
+  assert.deepEqual(resolveRepoHtmlLink('features/b.html', 'index.html'), { path: 'features/b.html', hash: '' });
+  assert.deepEqual(resolveRepoHtmlLink('features/b.html#section-2', 'index.html'), { path: 'features/b.html', hash: '#section-2' });
+  assert.deepEqual(resolveRepoHtmlLink('c.htm?x=1#top', 'features/b.html'), { path: 'features/c.htm', hash: '#top' });
+  assert.deepEqual(resolveRepoHtmlLink('../index.html', 'features/b.html'), { path: 'index.html', hash: '' });
+  assert.deepEqual(resolveRepoHtmlLink('./sibling.html', 'features/b.html'), { path: 'features/sibling.html', hash: '' });
+  assert.deepEqual(resolveRepoHtmlLink('my%20page.html#a', 'index.html'), { path: 'my page.html', hash: '#a' });
+
+  for (const rejected of [
+    '',
+    '#section-2',
+    '/v/other',
+    '/features/b.html',
+    'https://example.com/b.html',
+    '//example.com/b.html',
+    'mailto:dan@example.com',
+    'javascript:alert(1)',
+    'kit/a.css',
+    'diagram.svg',
+    'data.json',
+  ]) {
+    assert.equal(resolveRepoHtmlLink(rejected, 'features/b.html'), null, `must reject: ${rejected}`);
+  }
+});
+
+test('selectArtifactPage honours a valid HTML page and falls back to the default entry', () => {
+  const files = { 'kit/a.css': '', 'features/b.html': '', 'index.html': '' };
+  assert.equal(defaultArtifactPage(files), 'index.html');
+  assert.equal(selectArtifactPage(files, 'features/b.html'), 'features/b.html');
+  assert.equal(selectArtifactPage(files, 'missing.html'), 'index.html');
+  assert.equal(selectArtifactPage(files, 'kit/a.css'), 'index.html');
+  assert.equal(selectArtifactPage(files, 'toString'), 'index.html');
+  assert.equal(selectArtifactPage(files, ''), 'index.html');
+  assert.equal(defaultArtifactPage({ 'kit/a.css': '', 'book.htm': '' }), 'book.htm');
 });

@@ -100,6 +100,18 @@ test('account write denial after metadata lookup retains the edit-link recovery 
   assert.match(result.stderr,/this account cannot edit this artifact; use its edit link/);
 });
 
+test('read-only credential refusal is reported distinctly even on PUT or blob upload',async t=>{
+  const origin=await fixture(t,(req,res)=>req.method==='PUT'
+    ?json(res,403,{error:'This credential is read-only.',code:'read_only_credential'})
+    :normal(req,res));
+  const textResult=await update(origin,origin+'/v/item',input(t));
+  assert.notEqual(textResult.code,0);
+  assert.match(textResult.stderr,/this personal credential is read-only; create a full-access credential to update artifacts/);
+  const blobResult=await update(origin,origin+'/v/item',input(t,{binary:true}));
+  assert.notEqual(blobResult.code,0);
+  assert.match(blobResult.stderr,/this personal credential is read-only; create a full-access credential to update artifacts/);
+});
+
 test('account-authorized CLI updates obey named grants',async t=>{
   const state=mkdtempSync(join(tmpdir(),'account-update-worker-'));
   const port=await freePort();const app=await startWorker(state,{OWNER_EMAIL:'owner@example.com',APP_ORIGIN:`http://127.0.0.1:${port}`,TEST_MAIL_TRANSPORT:'loopback'},{port});
@@ -119,39 +131,80 @@ test('account-authorized CLI updates obey named grants',async t=>{
   assert.equal((await call('/api/artifacts/'+artifact.id+'/sharing',{method:'PUT',cookie:owner.cookie,body:{userId:editor.user.id,permission:'write'}})).status,200);
   const dir=input(t,{binary:true});
   await t.test('a personal named editor updates text and binary bytes without receiving a read grant',async()=>{
+    const infoRes=await fetch(app.base+'/api/artifacts/'+artifact.id,{headers:{Authorization:`Bearer ${issued.data.token}`}});
+    assert.equal(infoRes.status,200);
+    const infoData=await infoRes.json();
+    assert.equal(infoData.role,'write');
+    assert.equal(infoData.accessSource,'grant');
+    assert.equal(infoData.credentialAccess,'full');
     const result=await update(app.base,plain+'?returnTo=%2F',dir,issued.data.token);assert.equal(result.code,0);
     const output=JSON.parse(result.stdout);assert.equal(output.viewerUrl===plain,true);assert.equal(output.linkVerified,false);
-    const readToken=(await call('/api/artifacts/'+artifact.id,{cookie:owner.cookie})).data.readToken;
+    const ownerInfo=(await call('/api/artifacts/'+artifact.id,{cookie:owner.cookie})).data;
+    assert.equal(ownerInfo.accessSource,'owner');
+    const readToken=ownerInfo.readToken;
     assert.equal(/^[a-f0-9]{64}$/.test(readToken),true,'owner info supplies the actual reusable read capability');
     assert.equal(result.stdout.includes(readToken),false);
     const client=new Artifact(app.base,artifact.id,readToken),bundle=await client.bundle();
     assert.ok(bundle.blobs['image.png']);assert.deepEqual([...await client.blob(bundle.blobs['image.png'])],[137,80,78,71]);
     assert.equal(new TextDecoder().decode(bundle.files['index.html']).includes('Current document'),true);
   });
-  await t.test('a named reader is denied with an edit-link recovery hint and no content change',async()=>{
+  await t.test('a read-only personal credential reports read-only instead of no write grant',async()=>{
+    const ro=await call('/api/credentials',{cookie:editor.cookie,body:{name:'CLI read-only',access:'read'}});assert.equal(ro.status,201);
+    const infoRes=await fetch(app.base+'/api/artifacts/'+artifact.id,{headers:{Authorization:`Bearer ${ro.data.token}`}});
+    assert.equal(infoRes.status,200);
+    const infoData=await infoRes.json();
+    assert.equal(infoData.role,'write');
+    assert.equal(infoData.accessSource,'grant');
+    assert.equal(infoData.credentialAccess,'read');
+    const before=(await call('/api/artifacts/'+artifact.id,{cookie:owner.cookie})).data.tip;
+    writeFileSync(join(dir,'index.html'),'<!doctype html><h1>Must not land via read-only credential</h1>');
+    const result=await update(app.base,plain,dir,ro.data.token);
+    assert.notEqual(result.code,0);
+    assert.match(result.stderr,/this personal credential is read-only; create a full-access credential to update artifacts/);
+    assert.equal((await call('/api/artifacts/'+artifact.id,{cookie:owner.cookie})).data.tip,before);
+  });
+  await t.test('a named editor cannot rename and gets the rename refusal instead of a generic write error',async()=>{
+    try{
+      await exec(process.execPath,['scripts/publish-html.mjs','update','--json','--no-clipboard','--title=Renamed',plain,dir],{cwd:root,timeout:15000,env:{...process.env,HTML_PUBLISHER_URL:app.base,HTML_PUBLISHER_TOKEN:issued.data.token}});
+      assert.fail('expected rename refusal');
+    }catch(error){
+      assert.match(error.stderr||'',/Artifact owner required to rename/);
+    }
+  });
+  await t.test('a named reader gets a read-only-grant message and no content change',async()=>{
     assert.equal((await call('/api/artifacts/'+artifact.id+'/sharing',{method:'PUT',cookie:owner.cookie,body:{userId:editor.user.id,permission:'read'}})).status,200);
     const before=(await call('/api/artifacts/'+artifact.id,{cookie:owner.cookie})).data.tip;
     writeFileSync(join(dir,'index.html'),'<!doctype html><h1>Must not land</h1>');
-    const result=await update(app.base,plain,dir,issued.data.token);assert.notEqual(result.code,0);assert.match(result.stderr,/this account cannot edit this artifact; use its edit link/);
+    const result=await update(app.base,plain,dir,issued.data.token);assert.notEqual(result.code,0);
+    assert.match(result.stderr,/this account can read this artifact, not edit it; ask the owner for a write grant or use its edit link/);
     assert.equal((await call('/api/artifacts/'+artifact.id,{cookie:owner.cookie})).data.tip,before);
   });
-  await t.test('a revoked named grant gives the account edit-denial hint without revealing content',async()=>{
+  await t.test('a revoked named grant gives the not-found/no-access hint without revealing content',async()=>{
     assert.equal((await call('/api/artifacts/'+artifact.id+'/sharing',{method:'PUT',cookie:owner.cookie,body:{userId:editor.user.id,permission:null}})).status,200);
     const before=(await call('/api/artifacts/'+artifact.id,{cookie:owner.cookie})).data.tip;
     const result=await update(app.base,plain,dir,issued.data.token);assert.notEqual(result.code,0);
-    assert.match(result.stderr,/this account cannot edit this artifact; use its edit link/);
+    assert.match(result.stderr,/artifact not found or this account has no access to it; use its edit link/);
     assert.equal((await call('/api/artifacts/'+artifact.id,{cookie:owner.cookie})).data.tip,before);
   });
-  await t.test('a creator personal credential updates its own artifact and receives a verified read link',async()=>{
+  await t.test('a creator personal credential updates its own artifact and instance owner sees instance-owner accessSource',async()=>{
     const own=await call('/api/artifacts',{cookie:editor.cookie,body:{title:'Creator CLI fixture',ttlSeconds:null,files:{'index.html':Buffer.from('<!doctype html><h1>Creator original</h1>').toString('base64')}}});assert.equal(own.status,201);
     const path=app.base+'/v/'+own.data.id;
     const info=(await call('/api/artifacts/'+own.data.id,{cookie:editor.cookie})).data;
+    assert.equal(info.accessSource,'owner');
+    const instanceOwnerInfo=(await call('/api/artifacts/'+own.data.id,{cookie:owner.cookie})).data;
+    assert.equal(instanceOwnerInfo.accessSource,'instance-owner');
+    const ownerCred=await call('/api/credentials',{cookie:owner.cookie,body:{name:'Instance owner CLI'}});assert.equal(ownerCred.status,201);
+    writeFileSync(join(dir,'index.html'),'<!doctype html><h1>Instance owner update</h1>');
+    const ownerUp=await update(app.base,path,dir,ownerCred.data.token);assert.equal(ownerUp.code,0,ownerUp.stderr);
+    const editLink=(await call('/api/artifacts/'+own.data.id+'/edit-link',{method:'POST',cookie:editor.cookie})).data;
+    const editLinkInfo=await (await fetch(app.base+'/api/artifacts/'+own.data.id,{headers:{Authorization:`Token ${editLink.editUrl.split('#')[1]}`}})).json();
+    assert.equal(editLinkInfo.accessSource,'link');
     assert.equal(/^[a-f0-9]{64}$/.test(info.readToken),true);
     writeFileSync(join(dir,'index.html'),'<!doctype html><h1>Creator update</h1>');
     const result=await update(app.base,path,dir,issued.data.token);assert.equal(result.code,0);
     const output=JSON.parse(result.stdout);assert.equal(output.viewerUrl===path+'#'+info.readToken,true,'only the reusable read link is returned');assert.equal(output.linkVerified,true);
     const next=(await call('/api/artifacts/'+own.data.id,{cookie:editor.cookie})).data;
-    assert.equal(next.tip,output.checkin);assert.equal(next.timeline.length,2,'one update adds exactly one check-in');
+    assert.equal(next.tip,output.checkin);assert.equal(next.timeline.length,3,'two updates add two check-ins');
   });
   await t.test('search viewerUrl chains directly into plain-link read, history, expire, and delete',async()=>{
     const runCli=async(args,credential=issued.data.token)=>{
